@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Report successful authentication and session openings in local Linux logs."""
 import argparse
+from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 import gzip
 import json
@@ -19,6 +20,14 @@ PAM = re.compile(r"^pam_unix\(([^:]+):session\): session opened for user ([^\s(]
 ACCEPT = re.compile(r"^Accepted \S+ for (\S+) from (\S+) port (\d+)")
 START = re.compile(r"^Starting session: (.+) for (\S+) from (\S+) port (\d+)")
 SFTP = re.compile(r"^session opened for local user (\S+) from ")
+CALLER = re.compile(r"(?:\(uid=\d+\))? by ([^\s(]*)\(uid=(\d+)\)")
+SUDO = re.compile(r"^\s*(\S+)\s+:\s+((?:TTY=\S+\s+;\s+)?PWD=.*?\s+;\s+)"
+                  r"USER=(\S+)\s+;\s+(?:GROUP=\S+\s+;\s+)?COMMAND=(.+)$")
+CRON = re.compile(r"^\((\S+)\) CMD \((.*)\)$")
+CRON_SERVICES = {"cron", "crond"}
+INTERACTIVE = {"ssh-shell", "login", "remote", "gdm-password", "gdm-autologin",
+               "gdm-fingerprint", "gdm-smartcard", "lightdm", "lightdm-autologin",
+               "sddm", "sddm-autologin", "xdm", "lxdm"}
 SSH = {"sshd", "sshd-session", "sshd-auth"}
 
 
@@ -61,12 +70,14 @@ def files(since, now, directory=Path("/var/log")):
                     yield stamp, match["tag"], match["pid"], match["msg"]
 
 
-def journal(since, now):
+def journal(since, now, include_cron_commands=False):
     command = ["/usr/bin/journalctl", "--no-pager", "--quiet", "--output=json",
                "--since=@%d" % since.timestamp(), "--until=@%d" % (now.timestamp() + 1),
                "SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10"]
     for tag in sorted(SSH | {"internal-sftp", "sftp-server", "sudo", "su", "login"}):
         command.extend(["+", "SYSLOG_IDENTIFIER=" + tag])
+    if include_cron_commands:
+        command.extend(["+", "SYSLOG_IDENTIFIER=CRON", "+", "SYSLOG_IDENTIFIER=crond"])
     with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
         for line in proc.stdout:
             entry = json.loads(line)
@@ -81,14 +92,55 @@ def journal(since, now):
             raise OSError("journalctl failed")
 
 
-def events(records):
+def cron_commands(records):
+    # Cron forks before logging CMD. Match only unambiguous pairs, even
+    # when several jobs for the same account start in the same second.
+    recent = defaultdict(list)
+    matches = defaultdict(list)
+    for i, (stamp, tag, _, message) in enumerate(records):
+        pam = PAM.match(message)
+        cmd = CRON.match(message) if tag.lower() in CRON_SERVICES else None
+        if pam and pam[1] in CRON_SERVICES:
+            user = pam[2]
+        elif cmd:
+            user = cmd[1]
+        else:
+            continue
+        nearby = [j for j in recent[user] if stamp - records[j][0] <= timedelta(seconds=2)]
+        for j in nearby:
+            if bool(cmd) != bool(CRON.match(records[j][3])):
+                matches[i].append(j)
+                matches[j].append(i)
+        recent[user] = nearby + [i]
+    result = {}
+    for i, peers in matches.items():
+        if len(peers) == 1 and len(matches[peers[0]]) == 1:
+            cmd = CRON.match(records[peers[0]][3])
+            if cmd:
+                result[i] = cmd[2]
+    return result
+
+
+def events(records, no_cron=False, interactive=False, verbose=False):
+    records = sorted(records, key=lambda record: record[0])
+    commands = cron_commands(records) if verbose and not (no_cron or interactive) else {}
+    sudo = {}
     rows = []
     connections = {}
     processes = {}
-    for stamp, tag, pid, message in sorted(records, key=lambda record: record[0]):
+    for i, (stamp, tag, pid, message) in enumerate(records):
+        if tag in ("sudo", "sudo-i") and pid and (verbose or interactive):
+            detail = SUDO.match(message)
+            if detail:
+                sudo[pid, detail[3]] = (stamp, detail)
+                continue
         pam = PAM.match(message)
         if pam:
             service, user = pam.groups()
+            if no_cron and service in CRON_SERVICES:
+                continue
+            caller = host = command = ""
+            terminal = False
             if service in SSH:
                 previous = processes.get((pid, user))
                 if pid and previous and stamp - previous < timedelta(minutes=1):
@@ -96,7 +148,20 @@ def events(records):
                 service = "ssh"
             elif service == "systemd-user":
                 continue  # Per-user service manager, not another login.
-            rows.append((stamp, user, service))
+            elif service in CRON_SERVICES:
+                command = commands.get(i, "")
+            elif service in ("su", "su-l", "sudo", "sudo-i", "runuser", "runuser-l"):
+                by = CALLER.match(message, pam.end())
+                if by:
+                    caller = by[1] or "uid=" + by[2]
+                if service in ("sudo", "sudo-i"):
+                    previous = sudo.pop((pid, user), None)
+                    if previous and stamp - previous[0] <= timedelta(seconds=10):
+                        detail = previous[1]
+                        if not caller or caller.startswith("uid=") or caller == detail[1]:
+                            caller, command = detail[1], detail[4]
+                            terminal = bool(re.match(r"TTY=(?:/dev/)?(?:pts/\d+|tty\w+|console)\s", detail[2]))
+            rows.append((stamp, user, service, caller, host, command, terminal))
         elif tag in SSH:
             accepted = ACCEPT.match(message)
             start = START.match(message)
@@ -104,7 +169,7 @@ def events(records):
                 user, host, port = accepted.groups()
                 processes[pid, user] = stamp
                 connections[user, host, port] = len(rows)
-                rows.append((stamp, user, "ssh"))
+                rows.append((stamp, user, "ssh", "", host, "", False))
             elif start:
                 kind, user, host, port = start.groups()
                 if kind.startswith(("subsystem 'sftp'", 'subsystem "sftp"')) or (
@@ -121,22 +186,36 @@ def events(records):
                 index = connections.pop((user, host, port), None)
                 if index is not None:
                     rows[index] = None
-                rows.append((stamp, user, channel))
+                # OpenSSH usually logs only the session type.
+                command = ""
+                if kind.startswith(("command ", "forced-command ")) and "'" in kind:
+                    command = kind.split("'", 1)[1].rsplit("'", 1)[0]
+                rows.append((stamp, user, channel, "", host, command, False))
         elif tag in ("internal-sftp", "sftp-server"):
             opened = SFTP.match(message)
             if opened:
-                rows.append((stamp, opened[1], "sftp"))
-    return (row for row in rows if row is not None)
+                host = message[opened.end():].split()
+                rows.append((stamp, opened[1], "sftp", "", host[0].strip("[]") if host else "", "", False))
+    for row in rows:
+        if row and (not interactive or row[2] in INTERACTIVE or row[6]):
+            yield row[:6] if verbose else row[:3]
 
 
-def candidates(records):
+def is_access(record):
+    _, tag, _, message = record
+    return (PAM.match(message)
+            or (tag in SSH and (ACCEPT.match(message) or START.match(message)))
+            or (tag in ("internal-sftp", "sftp-server") and SFTP.match(message)))
+
+
+def candidates(records, verbose=False, interactive=False):
     # Discard failures, session closures and unrelated log traffic before sorting.
     selected = []
     for record in records:
         _, tag, _, message = record
-        if (PAM.match(message)
-                or (tag in SSH and (ACCEPT.match(message) or START.match(message)))
-                or (tag in ("internal-sftp", "sftp-server") and SFTP.match(message))):
+        if ((verbose and tag.lower() in CRON_SERVICES and CRON.match(message))
+                or ((verbose or interactive) and tag in ("sudo", "sudo-i") and SUDO.match(message))
+                or is_access(record)):
             selected.append(record)
     return selected
 
@@ -147,33 +226,42 @@ def main():
                         help="number of preceding 24-hour periods (default 14)")
     parser.add_argument("--source", choices=("auto", "journal", "files"), default="auto",
                         help="auto tries the journal first, then /var/log/auth.log*")
+    parser.add_argument("--no-cron", action="store_true", help="exclude cron sessions")
+    parser.add_argument("--interactive", action="store_true",
+                        help="only SSH shells, console/desktop logins and sudo with a logged TTY")
+    parser.add_argument("--verbose", action="store_true",
+                        help="include initiator, source and command when logged (may contain secrets)")
     args = parser.parse_args()
     now = datetime.now(UTC)
     if not 1 <= args.days < now.toordinal():
         parser.error("days must be a positive integer within the calendar range")
     since = now - timedelta(days=args.days)
+    include_cron_commands = args.verbose and not (args.no_cron or args.interactive)
     records = []
     journal_ok = False
     if args.source != "files":
         try:
-            records = candidates(journal(since, now))
+            records = candidates(journal(since, now, include_cron_commands), args.verbose, args.interactive)
             journal_ok = True
         except (OSError, ValueError, KeyError) as error:
             if args.source == "journal":
                 parser.exit(1, "Cannot read journal: %s\n" % error)
             print("Cannot read journal: %s" % error, file=sys.stderr)
-    if args.source == "files" or (args.source == "auto" and not records):
+    if args.source == "files" or (args.source == "auto" and not any(map(is_access, records))):
         try:
-            records = candidates(files(since, now))
+            records = candidates(files(since, now), args.verbose, args.interactive)
         except (OSError, EOFError) as error:
             if journal_ok and isinstance(error, FileNotFoundError):
                 print("No matching journal records and no auth.log files.", file=sys.stderr)
             else:
                 parser.exit(1, "Cannot read authentication logs: %s. Try sudo.\n" % error)
-    print("DATE_TIME\tUSER\tCHANNEL")
-    for stamp, user, channel in events(records):
+    header = "DATE_TIME\tUSER\tCHANNEL"
+    print(header + ("\tINITIATOR\tSOURCE\tCOMMAND" if args.verbose else ""))
+    for stamp, user, channel, *extra in events(records, args.no_cron, args.interactive, args.verbose):
         if user.isprintable() and channel.isprintable():
-            print(stamp.isoformat(timespec="seconds"), user, channel, sep="\t")
+            fields = ["".join(c if c.isprintable() else repr(c)[1:-1] for c in value) or "-"
+                      for value in extra]
+            print(stamp.isoformat(timespec="seconds"), user, channel, *fields, sep="\t")
 
 
 if __name__ == "__main__":

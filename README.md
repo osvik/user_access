@@ -9,6 +9,9 @@ packages are needed.
 sudo ./user_acess                 # last 14 days
 sudo ./user_acess 7               # last 7 × 24 hours
 sudo ./user_acess 30 --source files
+sudo ./user_acess 1 --verbose
+sudo ./user_acess 7 --no-cron --verbose
+sudo ./user_acess --interactive
 ```
 
 To install a system-wide copy, run
@@ -24,6 +27,33 @@ DATE_TIME	USER	CHANNEL
 2026-02-03T09:16:22+00:00	root	sudo
 2026-02-03T09:20:01+00:00	backup	cron
 ```
+
+## Optional filters and details
+
+- `--no-cron` hides `cron` and `crond` sessions. Other automation, such
+  as a scheduled `su-l` invocation, can still appear.
+- `--interactive` selects logged SSH shells, console logins, common desktop
+  logins (including autologin), and sudo sessions with a logged terminal.
+  These are clues to interactive use. Automation can also use a terminal.
+  Generic `ssh` rows, SSH commands, SFTP and `su` sessions are excluded.
+  A real SSH login may therefore be missing if the server only logged
+  authentication. Use `--no-cron` for a broader review.
+- `--verbose` adds `INITIATOR`, `SOURCE` and `COMMAND` to the same rows.
+  A dash means unavailable or ambiguous. **Commands may contain secrets.**
+  Review the output before sharing it.
+
+The initiator comes from su, runuser or sudo logs and may be a numeric
+UID. SSH and SFTP provide the remote address when logged. Sudo command
+records are matched by PID and target within the preceding 10 seconds.
+SSH commands are usually unavailable. The tool does not infer that a
+nearby SSH login initiated a sudo command.
+
+For cron, verbose mode also requests journal `CMD` entries. Because cron
+can log the command under a different PID, the report pairs a session
+with a command only when each has a single match for the same account
+within two seconds. This is an estimate. The scheduled command may itself
+check conditions and exit. File mode reads only authentication logs,
+which often lack cron commands.
 
 ## Reading the report
 

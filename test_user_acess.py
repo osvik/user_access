@@ -22,6 +22,59 @@ class ReportTests(unittest.TestCase):
         return [(user, channel) for _, user, channel in app["events"](
             app["candidates"](reversed(records)))]
 
+    def cli(self, messages, *args):
+        logs = [(since + timedelta(seconds=i), tag, pid, msg)
+                for i, (tag, pid, msg) in enumerate(messages)]
+        out = io.StringIO()
+        with patch.dict(app["main"].__globals__, journal=MagicMock(return_value=logs)), \
+                patch("sys.argv", ["user_acess", "--source", "journal", *args]), redirect_stdout(out):
+            app["main"]()
+        return [line.split("\t")[1:] for line in out.getvalue().splitlines()]
+
+    def test_cron(self):
+        messages = [
+            ("CRON", "2", "pam_unix(cron:session): session opened for user root by (uid=0)"),
+            ("CRON", "3", "(root) CMD (cd / && run-parts --report /etc/cron.hourly)"),
+            ("su", "4", "pam_unix(su-l:session): session opened for user mysql(uid=100) by root(uid=0)")]
+        self.assertEqual(self.cli(messages, "--verbose", "7"), [
+            ["USER", "CHANNEL", "INITIATOR", "SOURCE", "COMMAND"],
+            ["root", "cron", "-", "-", "cd / && run-parts --report /etc/cron.hourly"],
+            ["mysql", "su-l", "root", "-", "-"]])
+        self.assertEqual(self.cli(messages, "--no-cron")[1:], [["mysql", "su-l"]])
+        self.assertEqual(self.cli(messages, "--no-cron", "--verbose")[1:],
+                         [["mysql", "su-l", "root", "-", "-"]])
+        self.assertEqual(self.cli(messages[:2] + [("CRON", "5", "(root) CMD (other)")],
+                                  "--verbose")[1][-1], "-")
+
+    def test_interactive(self):
+        messages = [
+            ("sshd", "1", "Accepted publickey for ann from ::1 port 42 ssh2"),
+            ("sshd", "2", "Starting session: shell on pts/0 for ann from ::1 port 42 id 0"),
+            ("sshd", "3", "Accepted password for bob from ::2 port 43 ssh2"),
+            ("sshd", "4", "Starting session: command for bob from ::3 port 44 id 0"),
+            ("internal-sftp", "5", "session opened for local user ann from [::4]"),
+            ("login", "6", "pam_unix(login:session): session opened for user joe"),
+            ("gdm", "7", "pam_unix(gdm-password:session): session opened for user mia"),
+            ("su", "8", "pam_unix(su-l:session): session opened for user mysql by (uid=0)"),
+            ("CRON", "9", "pam_unix(cron:session): session opened for user root")]
+        self.assertEqual(self.cli(messages, "--interactive", "--verbose")[1:], [
+            ["ann", "ssh-shell", "-", "::1", "-"], ["joe", "login", "-", "-", "-"],
+            ["mia", "gdm-password", "-", "-", "-"]])
+        self.assertEqual(self.cli(messages, "--verbose")[4], ["ann", "sftp", "-", "::4", "-"])
+
+    def test_sudo(self):
+        messages = [
+            ("sudo", "8", " ann : TTY=pts/0 ; PWD=/home/ann ; USER=root ; COMMAND=/bin/echo a\tb"),
+            ("sudo", "9", "pam_unix(sudo:session): session opened for user root by (uid=12)"),
+            ("sudo", "8", "pam_unix(sudo:session): session opened for user root(uid=0) by ann(uid=12)"),
+            ("sudo", "3", " bob : PWD=/ ; USER=root ; COMMAND=/bin/true"),
+            ("sudo", "3", "pam_unix(sudo:session): session opened for user root by bob(uid=10)")]
+        self.assertEqual(self.cli(messages, "--verbose")[1:], [
+            ["root", "sudo", "uid=12", "-", "-"],
+            ["root", "sudo", "ann", "-", r"/bin/echo a\tb"],
+            ["root", "sudo", "bob", "-", "/bin/true"]])
+        self.assertEqual(self.cli(messages, "--interactive")[1:], [["root", "sudo"]])
+
     def test_ssh(self):
         for tag in ("sshd", "sshd-session"):
             connection = [
