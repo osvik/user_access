@@ -1,0 +1,180 @@
+#!/usr/bin/python3 -I
+"""Report successful authentication and session openings in local Linux logs."""
+import argparse
+from datetime import datetime, timezone, timedelta
+import gzip
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+UTC = timezone.utc
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+SYSLOG = re.compile(
+    r"^(?P<date>[A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d|\d{4}-\S+) "
+    r"\S+ (?P<tag>[^\s:\[]+)(?:\[(?P<pid>\d+)\])?:\s*(?P<msg>.*)"
+)
+PAM = re.compile(r"^pam_unix\(([^:]+):session\): session opened for user ([^\s(]+)")
+ACCEPT = re.compile(r"^Accepted \S+ for (\S+) from (\S+) port (\d+)")
+START = re.compile(r"^Starting session: (.+) for (\S+) from (\S+) port (\d+)")
+SFTP = re.compile(r"^session opened for local user (\S+) from ")
+SSH = {"sshd", "sshd-session", "sshd-auth"}
+
+
+def log_date(value, now):
+    if value[0].isdigit():
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+    # Traditional syslog uses server local time and omits the year.
+    month, day, clock = value.split()
+    parts = [MONTHS.index(month) + 1, int(day), *map(int, clock.split(":"))]
+    for year in (now.astimezone().year, now.astimezone().year - 1):
+        try:
+            stamp = datetime(year, *parts).astimezone(UTC)
+        except ValueError:
+            continue
+        if stamp <= now:
+            return stamp
+    raise ValueError("invalid syslog date")
+
+
+def files(since, now, directory=Path("/var/log")):
+    paths = [p for p in directory.glob("auth.log*")
+             if re.fullmatch(r"auth\.log(?:\.\d+)?(?:\.gz)?", p.name) and p.is_file()]
+    if not paths:
+        raise FileNotFoundError("no auth.log files found")
+    for path in paths:
+        modified = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+        if modified < since:
+            continue
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", errors="replace") as stream:
+            for line in stream:
+                match = SYSLOG.match(line)
+                if not match:
+                    continue
+                try:
+                    stamp = log_date(match["date"], min(now, modified))
+                except ValueError:
+                    continue
+                if since <= stamp <= now:
+                    yield stamp, match["tag"], match["pid"], match["msg"]
+
+
+def journal(since, now):
+    command = ["/usr/bin/journalctl", "--no-pager", "--quiet", "--output=json",
+               "--since=@%d" % since.timestamp(), "--until=@%d" % (now.timestamp() + 1),
+               "SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10"]
+    for tag in sorted(SSH | {"internal-sftp", "sftp-server", "sudo", "su", "login"}):
+        command.extend(["+", "SYSLOG_IDENTIFIER=" + tag])
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+        for line in proc.stdout:
+            entry = json.loads(line)
+            message = entry.get("MESSAGE")
+            if not isinstance(message, str):
+                continue
+            stamp = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1e6, UTC)
+            if since <= stamp <= now:
+                yield (stamp, entry.get("SYSLOG_IDENTIFIER") or entry.get("_COMM", ""),
+                       entry.get("_PID"), message)
+        if proc.wait():
+            raise OSError("journalctl failed")
+
+
+def events(records):
+    rows = []
+    connections = {}
+    processes = {}
+    for stamp, tag, pid, message in sorted(records, key=lambda record: record[0]):
+        pam = PAM.match(message)
+        if pam:
+            service, user = pam.groups()
+            if service in SSH:
+                previous = processes.get((pid, user))
+                if pid and previous and stamp - previous < timedelta(minutes=1):
+                    continue
+                service = "ssh"
+            elif service == "systemd-user":
+                continue  # Per-user service manager, not another login.
+            rows.append((stamp, user, service))
+        elif tag in SSH:
+            accepted = ACCEPT.match(message)
+            start = START.match(message)
+            if accepted:
+                user, host, port = accepted.groups()
+                processes[pid, user] = stamp
+                connections[user, host, port] = len(rows)
+                rows.append((stamp, user, "ssh"))
+            elif start:
+                kind, user, host, port = start.groups()
+                if kind.startswith(("subsystem 'sftp'", 'subsystem "sftp"')) or (
+                        kind.startswith("forced-command ") and "'internal-sftp" in kind):
+                    channel = "sftp"
+                elif kind.startswith("shell"):
+                    channel = "ssh-shell"
+                elif kind.startswith(("command", "forced-command")):
+                    channel = "ssh-command"
+                else:
+                    channel = "ssh-subsystem"
+                # Replace only the first connection record. Multiplexed
+                # sessions on this connection are separate accesses.
+                index = connections.pop((user, host, port), None)
+                if index is not None:
+                    rows[index] = None
+                rows.append((stamp, user, channel))
+        elif tag in ("internal-sftp", "sftp-server"):
+            opened = SFTP.match(message)
+            if opened:
+                rows.append((stamp, opened[1], "sftp"))
+    return (row for row in rows if row is not None)
+
+
+def candidates(records):
+    # Discard failures, session closures and unrelated log traffic before sorting.
+    selected = []
+    for record in records:
+        _, tag, _, message = record
+        if (PAM.match(message)
+                or (tag in SSH and (ACCEPT.match(message) or START.match(message)))
+                or (tag in ("internal-sftp", "sftp-server") and SFTP.match(message))):
+            selected.append(record)
+    return selected
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("days", nargs="?", type=int, default=14,
+                        help="number of preceding 24-hour periods (default 14)")
+    parser.add_argument("--source", choices=("auto", "journal", "files"), default="auto",
+                        help="auto tries the journal first, then /var/log/auth.log*")
+    args = parser.parse_args()
+    now = datetime.now(UTC)
+    if not 1 <= args.days < now.toordinal():
+        parser.error("days must be a positive integer within the calendar range")
+    since = now - timedelta(days=args.days)
+    records = []
+    journal_ok = False
+    if args.source != "files":
+        try:
+            records = candidates(journal(since, now))
+            journal_ok = True
+        except (OSError, ValueError, KeyError) as error:
+            if args.source == "journal":
+                parser.exit(1, "Cannot read journal: %s\n" % error)
+            print("Cannot read journal: %s" % error, file=sys.stderr)
+    if args.source == "files" or (args.source == "auto" and not records):
+        try:
+            records = candidates(files(since, now))
+        except (OSError, EOFError) as error:
+            if journal_ok and isinstance(error, FileNotFoundError):
+                print("No matching journal records and no auth.log files.", file=sys.stderr)
+            else:
+                parser.exit(1, "Cannot read authentication logs: %s. Try sudo.\n" % error)
+    print("DATE_TIME\tUSER\tCHANNEL")
+    for stamp, user, channel in events(records):
+        if user.isprintable() and channel.isprintable():
+            print(stamp.isoformat(timespec="seconds"), user, channel, sep="\t")
+
+
+if __name__ == "__main__":
+    main()
