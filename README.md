@@ -12,6 +12,9 @@ sudo ./user_acess 30 --source files
 sudo ./user_acess 1 --verbose
 sudo ./user_acess 7 --no-cron --verbose
 sudo ./user_acess --interactive
+sudo ./user_acess 14 --verbose --no-cron --collapse
+sudo ./user_acess 14 --exclude mysql:su-l:uid=0
+sudo ./user_acess 14 --exclude-user mysql
 ```
 
 To install a system-wide copy, run
@@ -41,6 +44,24 @@ DATE_TIME	USER	CHANNEL
 - `--verbose` adds `INITIATOR`, `SOURCE` and `COMMAND` to the same rows.
   A dash means unavailable or ambiguous. **Commands may contain secrets.**
   Review the output before sharing it.
+- `--exclude-user mysql` removes all accesses to the target account, including SSH.
+- `--exclude mysql:su-l:uid=0` removes only rows matching that exact target,
+  channel and initiator. Use the values shown by `--verbose`, including
+  `-` for an unknown initiator. A named `root` and `uid=0` are distinct.
+  Both exclusion flags can be repeated and work without `--verbose`.
+- `--collapse` applies after filtering. It moves regular runs of `su`, `su-l`,
+  `runuser`, `runuser-l`, `cron` and `crond` into a separate **RECURRING ACTIVITY**
+  table at the end. SSH, SFTP, sudo and other channels stay in the main table.
+
+A run needs five consecutive events with the same user, channel, initiator,
+source and command at regular intervals. The report estimates the interval
+in whole seconds and allows up to 10% timing variation, capped at two seconds
+from each expected time. Extra off-schedule events stay visible. A missed
+occurrence ends the run. Regular timing alone cannot establish who started
+a task. Omit `--collapse` to review every timestamp or consume a single TSV table.
+
+The summary shows the initiator, count, interval and first and last timestamps.
+Only `--verbose` displays sources and commands, even when used for grouping.
 
 The initiator comes from su, runuser or sudo logs and may be a numeric
 UID. SSH and SFTP provide the remote address when logged. Sudo command
@@ -48,7 +69,7 @@ records are matched by PID and target within the preceding 10 seconds.
 SSH commands are usually unavailable. The tool does not infer that a
 nearby SSH login initiated a sudo command.
 
-For cron, verbose mode also requests journal `CMD` entries. Because cron
+For cron, both `--verbose` and `--collapse` request journal `CMD` entries. Because cron
 can log the command under a different PID, the report pairs a session
 with a command only when each has a single match for the same account
 within two seconds. This is an estimate. The scheduled command may itself

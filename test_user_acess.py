@@ -31,6 +31,49 @@ class ReportTests(unittest.TestCase):
             app["main"]()
         return [line.split("\t")[1:] for line in out.getvalue().splitlines()]
 
+    def test_exclusions(self):
+        msg = "pam_unix(su-l:session): session opened for user mysql by "
+        messages = [("su", "1", msg + "(uid=0)"), ("su", "2", msg + "ann(uid=1000)"),
+                    ("sshd", "3", "Accepted password for mysql from ::1 port 42"),
+                    ("su", "4", msg.replace("mysql", "bob") + "(uid=0)")]
+        self.assertEqual(self.cli(messages, "--exclude", "mysql:su-l:uid=0",
+                                  "--exclude", "bob:su-l:uid=0")[1:],
+                         [["mysql", "su-l"], ["mysql", "ssh"]])
+        self.assertEqual(self.cli(messages, "--exclude-user", "mysql")[1:], [["bob", "su-l"]])
+        self.assertEqual(self.cli(messages, "--exclude-user", "mysql", "--exclude-user", "bob")[1:], [])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.cli(messages, "--exclude", "mysql:su-l")
+
+    def test_collapse_cli(self):
+        message = ("su", "1", "pam_unix(su-l:session): session opened for user mysql by (uid=0)")
+        self.assertEqual(len(self.cli([message] * 5)), 6)
+        self.assertEqual(len(self.cli([message] * 4, "--collapse")), 5)
+        result = self.cli([message] * 5, "--collapse", "--verbose", "--no-cron")
+        self.assertEqual(result[-1], ["su-l", "uid=0", "-", "-", "5", "1s",
+                                      since.isoformat(), (since + timedelta(seconds=4)).isoformat()])
+        self.assertEqual(len(self.cli([message] * 5, "--collapse", "--exclude", "mysql:su-l:uid=0")), 1)
+
+    def test_collapse_jitter_and_extras(self):
+        key = ("mysql", "su-l", "uid=0", "", "")
+        times = [0, 900, 1801, 2700, 3600, 3900, 4500, 5400, 7200]
+        rows = [(since + timedelta(seconds=t), *key) for t in times]
+        visible, summary = app["collapse"](rows)
+        self.assertEqual(list(visible), [rows[5], rows[-1]])
+        self.assertEqual(summary, [(since, rows[-2][0], key, 7, 900)])
+        self.assertEqual(app["interval"](900), "15m")
+
+    def test_collapse_preserves_distinct_activity(self):
+        keys = [("ann", channel, "", "", "") for channel in
+                ("ssh", "ssh-shell", "ssh-command", "sftp", "sudo", "sudo-i", "login")]
+        rows = [(since + timedelta(minutes=i), *key) for i in range(6) for key in keys]
+        for i in range(6):
+            stamp = since + timedelta(minutes=i)
+            rows.append((stamp, "mysql", "su", str(i % 2), "", ""))
+            rows.append((stamp, "root", "cron", "", "", str(i % 2)))
+        visible, summary = app["collapse"](sorted(rows))
+        self.assertEqual(list(visible), sorted(rows))
+        self.assertEqual(summary, [])
+
     def test_cron(self):
         messages = [
             ("CRON", "2", "pam_unix(cron:session): session opened for user root by (uid=0)"),

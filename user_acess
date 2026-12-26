@@ -7,6 +7,7 @@ import gzip
 import json
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import sys
 
@@ -220,6 +221,67 @@ def candidates(records, verbose=False, interactive=False):
     return selected
 
 
+def exclusion(value):
+    parts = value.split(":")
+    if len(parts) != 3 or not all(parts):
+        raise argparse.ArgumentTypeError("expected USER:CHANNEL:INITIATOR")
+    return tuple(parts)
+
+
+def recurring_runs(entries):
+    # Estimate the period from five events, then check against the original
+    # schedule so that small errors cannot accumulate into a large drift.
+    start = 0
+    while start + 5 <= len(entries):
+        first = entries[start][1]
+        period = round(median((entries[j][1] - entries[j-1][1]).total_seconds()
+                              for j in range(start + 1, start + 5)))
+        if period < 1:
+            start += 1
+            continue
+        tolerance = min(2, period / 10)
+        matched = [start]
+        for j in range(start + 1, len(entries)):
+            offset = (entries[j][1] - first).total_seconds() - period * len(matched)
+            if offset > tolerance:
+                break
+            if offset >= -tolerance:
+                matched.append(j)
+            elif len(matched) < 5:
+                break  # Require five consecutive matches before skipping extras.
+        if len(matched) < 5:
+            start += 1
+            continue
+        yield period, [entries[j] for j in matched]
+        start = matched[-1] + 1
+
+
+def collapse(rows):
+    groups = defaultdict(list)
+    for index, row in enumerate(rows):
+        if row[2] in CRON_SERVICES or row[2] in ("su", "su-l", "runuser", "runuser-l"):
+            groups[row[1:]].append((index, row[0]))
+    hidden = set()
+    summaries = []
+    for key, entries in groups.items():
+        for period, run in recurring_runs(entries):
+            hidden.update(index for index, _ in run)
+            summaries.append((run[0][1], run[-1][1], key, len(run), period))
+    return (row for i, row in enumerate(rows) if i not in hidden), sorted(summaries)
+
+
+def fields(values):
+    return ["".join(c if c.isprintable() else repr(c)[1:-1] for c in value) or "-"
+            for value in values]
+
+
+def interval(seconds):
+    for unit, suffix in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds % unit == 0:
+            return str(seconds // unit) + suffix
+    return str(seconds) + "s"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("days", nargs="?", type=int, default=14,
@@ -231,17 +293,24 @@ def main():
                         help="only SSH shells, console/desktop logins and sudo with a logged TTY")
     parser.add_argument("--verbose", action="store_true",
                         help="include initiator, source and command when logged (may contain secrets)")
+    parser.add_argument("--collapse", action="store_true",
+                        help="summarize regular runs of 5+ su, runuser or cron sessions")
+    parser.add_argument("--exclude-user", action="append", default=[], metavar="USER",
+                        help="exclude a target account across all channels (repeatable)")
+    parser.add_argument("--exclude", action="append", type=exclusion, default=[],
+                        metavar="USER:CHANNEL:INITIATOR", help="exclude an exact match (repeatable)")
     args = parser.parse_args()
     now = datetime.now(UTC)
     if not 1 <= args.days < now.toordinal():
         parser.error("days must be a positive integer within the calendar range")
     since = now - timedelta(days=args.days)
-    include_cron_commands = args.verbose and not (args.no_cron or args.interactive)
+    details = args.verbose or args.collapse or bool(args.exclude)
+    include_cron_commands = (args.verbose or args.collapse) and not (args.no_cron or args.interactive)
     records = []
     journal_ok = False
     if args.source != "files":
         try:
-            records = candidates(journal(since, now, include_cron_commands), args.verbose, args.interactive)
+            records = candidates(journal(since, now, include_cron_commands), details, args.interactive)
             journal_ok = True
         except (OSError, ValueError, KeyError) as error:
             if args.source == "journal":
@@ -249,7 +318,7 @@ def main():
             print("Cannot read journal: %s" % error, file=sys.stderr)
     if args.source == "files" or (args.source == "auto" and not any(map(is_access, records))):
         try:
-            records = candidates(files(since, now), args.verbose, args.interactive)
+            records = candidates(files(since, now), details, args.interactive)
         except (OSError, EOFError) as error:
             if journal_ok and isinstance(error, FileNotFoundError):
                 print("No matching journal records and no auth.log files.", file=sys.stderr)
@@ -257,11 +326,24 @@ def main():
                 parser.exit(1, "Cannot read authentication logs: %s. Try sudo.\n" % error)
     header = "DATE_TIME\tUSER\tCHANNEL"
     print(header + ("\tINITIATOR\tSOURCE\tCOMMAND" if args.verbose else ""))
-    for stamp, user, channel, *extra in events(records, args.no_cron, args.interactive, args.verbose):
-        if user.isprintable() and channel.isprintable():
-            fields = ["".join(c if c.isprintable() else repr(c)[1:-1] for c in value) or "-"
-                      for value in extra]
-            print(stamp.isoformat(timespec="seconds"), user, channel, *fields, sep="\t")
+    rows = events(records, args.no_cron, args.interactive, details)
+    rows = (row for row in rows if row[1].isprintable() and row[2].isprintable()
+            and row[1] not in args.exclude_user
+            and (not args.exclude or (row[1], row[2], row[3] or "-") not in args.exclude))
+    summaries = []
+    if args.collapse:
+        rows, summaries = collapse(list(rows))
+    for stamp, user, channel, *extra in rows:
+        print(stamp.isoformat(timespec="seconds"), user, channel,
+              *fields(extra if args.verbose else []), sep="\t")
+
+    if summaries:
+        print("\nRECURRING ACTIVITY")
+        print("USER\tCHANNEL\tINITIATOR" + ("\tSOURCE\tCOMMAND" if args.verbose else "")
+              + "\tCOUNT\tINTERVAL\tFIRST\tLAST")
+        for first, last, key, count, period in summaries:
+            print(*fields(key if args.verbose else key[:3]), count, interval(period),
+                  first.isoformat(timespec="seconds"), last.isoformat(timespec="seconds"), sep="\t")
 
 
 if __name__ == "__main__":
