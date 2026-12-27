@@ -85,10 +85,14 @@ def journal(since, now, include_cron_commands=False):
             message = entry.get("MESSAGE")
             if not isinstance(message, str):
                 continue
+            # Repeated or unprintable fields arrive as arrays, oversized ones as
+            # null. Any local user can log these, so never assume a string.
+            tag = entry.get("SYSLOG_IDENTIFIER") or entry.get("_COMM")
+            if not isinstance(tag, str):
+                tag = ""
             stamp = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1e6, UTC)
             if since <= stamp <= now:
-                yield (stamp, entry.get("SYSLOG_IDENTIFIER") or entry.get("_COMM", ""),
-                       entry.get("_PID"), message)
+                yield stamp, tag, entry.get("_PID"), message
         if proc.wait():
             raise OSError("journalctl failed")
 

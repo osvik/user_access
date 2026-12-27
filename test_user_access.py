@@ -184,6 +184,27 @@ class ReportTests(unittest.TestCase):
             self.assertIn("--since=@%d" % since.timestamp(), call.call_args[0][0])
         self.assertEqual(out.getvalue(), "DATE_TIME\tUSER\tCHANNEL\n2024-12-19T12:00:00+00:00\tann\tssh\n")
 
+    def test_journal_malformed_tags(self):
+        stamp = str(int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1e6))
+        def entry(message, **tags):
+            return json.dumps(dict(__REALTIME_TIMESTAMP=stamp, _PID="1", MESSAGE=message, **tags))
+        pam = "pam_unix(su:session): session opened for user bob by (uid=0)"
+        lines = [entry("x", SYSLOG_IDENTIFIER=["sshd", "sudo"]), entry("x", SYSLOG_IDENTIFIER=[1, 65]),
+                 entry("x", SYSLOG_IDENTIFIER=None), entry("x", _COMM=[1, 65]), entry("x", _COMM=None),
+                 entry(pam, SYSLOG_IDENTIFIER=[1, 65]),
+                 entry("Accepted password for ann from ::1 port 42", SYSLOG_IDENTIFIER="sshd")]
+        for option in ("--source=journal", "--verbose", "--interactive", "--collapse"):
+            proc = MagicMock(stdout=lines)
+            proc.__enter__.return_value = proc
+            proc.wait.return_value = 0
+            out = io.StringIO()
+            with patch("subprocess.Popen", return_value=proc), \
+                    patch.dict(app["main"].__globals__, files=MagicMock(return_value=[])), \
+                    patch("sys.argv", ["user_access", option]), redirect_stdout(out):
+                app["main"]()
+            users = [line.split("\t")[1] for line in out.getvalue().splitlines()[1:]]
+            self.assertEqual(users, [] if option == "--interactive" else ["bob", "ann"])
+
     def test_journal_unavailable(self):
         out = io.StringIO()
         logs = MagicMock(return_value=[
