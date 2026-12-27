@@ -126,6 +126,38 @@ class ReportTests(unittest.TestCase):
             ["root", "sudo", "bob", "-", "/bin/true"]])
         self.assertEqual(self.cli(messages, "--interactive")[1:], [["root", "sudo"]])
 
+    def test_sudo_cannot_hide(self):
+        pam = "pam_unix(sudo:session): session opened for user root(uid=0) by ann(uid=0)"
+        cases = [  # Record after the terminal, command shown
+            ("PWD=/ ; USER=root ; COMMAND=/bin/bash", "/bin/bash"),
+            ("PWD=/a ; USER=zz ; COMMAND=ls ; USER=root ; COMMAND=/bin/bash", "/bin/bash"),
+            ("PWD=/a ; USER=root ; COMMAND=ls ; USER=root ; COMMAND=/bin/bash",
+             "ls ; USER=root ; COMMAND=/bin/bash"),
+            ("PWD=/a ; USER=root ; x ; USER=root ; COMMAND=/bin/bash", "/bin/bash"),
+            ("PWD=/a\n ; USER=root ; COMMAND=/bin/bash", "/bin/bash"),
+            ("PWD=/ ; USER=root ; ENV=A=b ; COMMAND=/bin/bash", "/bin/bash"),
+            ("CHROOT=/c ; PWD=/ ; USER=root ; GROUP=adm ; TSID=000001 ; COMMAND=/bin/bash", "/bin/bash"),
+            ("PWD=/very/long/path/moved/the/rest/to/another/message", "-")]
+        for user in ("ann", "root"):  # sudo and PAM may disagree about the caller.
+            for record, command in cases:
+                messages = [("sudo", "1", "%s : TTY=pts/0 ; %s" % (user, record)), ("sudo", "1", pam)]
+                self.assertEqual(self.cli(messages, "-iv")[1:], [["root", "sudo", "ann", "-", command]])
+        for record in ("PWD=/a ; TTY=pts/0 ; USER=root ; COMMAND=x", "TTY=unknown ; PWD=/ ; USER=root ; COMMAND=x",
+                       "3 incorrect password attempts ; TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=x"):
+            self.assertEqual(self.cli([("sudo", "1", "ann : " + record), ("sudo", "1", pam)], "-i")[1:], [])
+
+    def test_journal_binary_message(self):
+        entry = dict(__REALTIME_TIMESTAMP=str(int(since.timestamp() * 1e6)), _PID="1", _UID="0",
+                     SYSLOG_IDENTIFIER="sudo",
+                     MESSAGE=list(b"ann : TTY=pts/0 ; PWD=/\xff ; USER=root ; COMMAND=/bin/bash"))
+        proc = MagicMock(stdout=[json.dumps(entry), json.dumps(dict(entry, MESSAGE=["a", "b"]))])
+        proc.__enter__.return_value = proc
+        proc.wait.return_value = 0
+        with patch("subprocess.Popen", return_value=proc):
+            records = list(app["journal"](since, now))
+        self.assertEqual([r[3] for r in records],
+                         ["ann : TTY=pts/0 ; PWD=/\ufffd ; USER=root ; COMMAND=/bin/bash"])
+
     def test_ssh(self):
         for tag in ("sshd", "sshd-session"):
             connection = [

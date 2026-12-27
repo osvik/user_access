@@ -87,7 +87,8 @@ Only `--verbose` displays sources and commands, even when used for grouping.
 
 The initiator comes from su, runuser or sudo logs and may be a numeric
 UID. SSH and SFTP provide the remote address when logged. Sudo command
-records are matched by PID and target within the preceding 10 seconds.
+records are matched by PID within the preceding 10 seconds. A crafted
+directory name or variable can add misleading text before the real command.
 SSH commands are usually unavailable. The tool does not infer that a
 nearby SSH login initiated a sudo command.
 
