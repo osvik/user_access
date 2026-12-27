@@ -26,7 +26,8 @@ class ReportTests(unittest.TestCase):
         logs = [(since + timedelta(seconds=i), tag, pid, msg, not untrusted)
                 for i, (tag, pid, msg, *untrusted) in enumerate(messages)]
         out = io.StringIO()
-        with patch.dict(app["main"].__globals__, journal=MagicMock(return_value=logs)), \
+        with patch.dict(app["main"].__globals__, journal=MagicMock(return_value=logs),
+                        journal_start=lambda since: since), \
                 patch("sys.argv", ["user_access", "--source", "journal", *args]), redirect_stdout(out):
             app["main"]()
         return [line.split("\t")[1:] for line in out.getvalue().splitlines()]
@@ -224,7 +225,8 @@ class ReportTests(unittest.TestCase):
                                        MESSAGE="Accepted password for ann from ::1 port 42"))]
         out = io.StringIO()
         with patch("subprocess.Popen", return_value=proc) as call, patch("sys.argv", ["user_access"]), \
-                patch.dict(app["main"].__globals__, datetime=MagicMock(wraps=datetime)), redirect_stdout(out):
+                patch.dict(app["main"].__globals__, datetime=MagicMock(wraps=datetime),
+                           journal_start=lambda since: since), redirect_stdout(out):
             app["main"].__globals__["datetime"].now.return_value = now
             app["main"]()
             self.assertIn("--since=@%d" % since.timestamp(), call.call_args[0][0])
@@ -245,7 +247,8 @@ class ReportTests(unittest.TestCase):
             proc.wait.return_value = 0
             out = io.StringIO()
             with patch("subprocess.Popen", return_value=proc), \
-                    patch.dict(app["main"].__globals__, files=MagicMock(return_value=[])), \
+                    patch.dict(app["main"].__globals__, files=MagicMock(return_value=[]),
+                               journal_start=lambda since: since), \
                     patch("sys.argv", ["user_access", option]), redirect_stdout(out):
                 app["main"]()
             users = [line.split("\t")[1] for line in out.getvalue().splitlines()[1:]]
@@ -313,15 +316,92 @@ class ReportTests(unittest.TestCase):
     def test_journal_unavailable(self):
         out = io.StringIO()
         logs = MagicMock(return_value=[
-            (since, "sudo", "8", "pam_unix(sudo:session): session opened for user root", True)])
+            (datetime.now(timezone.utc) - timedelta(hours=1), "sudo", "8",
+             "pam_unix(sudo:session): session opened for user root", True)])
         with patch("subprocess.Popen", side_effect=FileNotFoundError("no journalctl")), \
                 patch.dict(app["main"].__globals__, files=logs), \
                 patch("sys.argv", ["user_access", "7"]), \
                 redirect_stdout(out), redirect_stderr(io.StringIO()):
             app["main"]()
         start, end = logs.call_args[0]
-        self.assertEqual(end - start, timedelta(days=7))
+        self.assertEqual(end - start, timedelta(days=8))  # Includes the look-back.
         self.assertIn("\troot\tsudo\n", out.getvalue())
+
+    def combined(self, journal, start, files, *args):
+        """Run a 10-day report. Times are in days before the end."""
+        end = datetime.now(timezone.utc)
+        def records(items):
+            return [(end - timedelta(days=days), tag, pid, msg, True) for days, tag, pid, msg in items]
+        out, err = io.StringIO(), io.StringIO()
+        logs = files if isinstance(files, Exception) else [records(files)]
+        with patch.dict(app["main"].__globals__, journal=MagicMock(return_value=records(journal)),
+                        journal_start=lambda since: start and max(since, end - timedelta(days=start)),
+                        files=MagicMock(side_effect=logs)), \
+                patch("sys.argv", ["user_access", "10", *args]), redirect_stdout(out), redirect_stderr(err):
+            app["main"]()
+        return [line.split("\t")[1] for line in out.getvalue().splitlines()[1:]], err.getvalue()
+
+    def test_journal_gap(self):
+        def ssh(days, user, pid="1"):
+            return days, "sshd", pid, "Accepted password for %s from ::1 port 42" % user
+        journal = [ssh(1, "new")]
+        logs = [ssh(10.5, "ancient"), ssh(8, "old"), ssh(1, "new")]
+        users, err = self.combined(journal, 2, logs)
+        self.assertEqual(users, ["old", "new"])
+        self.assertIn("Note:", err)
+        self.assertNotIn("Warning", err)
+        # auth.log is not needed when the journal covers the whole period.
+        self.assertEqual(self.combined(journal, 11, AssertionError()), (["new"], ""))
+        # Report whatever remains uncovered.
+        users, err = self.combined(journal, 2, logs[1:])
+        self.assertEqual(users, ["old", "new"])
+        self.assertIn("Warning: no logs found", err)
+        for error in (FileNotFoundError(), PermissionError()):
+            users, err = self.combined(journal, 2, error)
+            self.assertEqual(users, ["new"])
+            self.assertIn("Warning: no logs found", err)
+        users, err = self.combined(journal, 2, AssertionError(), "--source", "journal")
+        self.assertEqual(users, ["new"])
+        self.assertIn("Warning: no logs found", err)
+        # An empty journal leaves everything to auth.log.
+        self.assertEqual(self.combined([], None, logs)[0], ["old", "new"])
+        # The same message in both logs near the boundary counts once, and
+        # older user journals only add what auth.log does not cover.
+        second = 1 / 86400
+        users, _ = self.combined([ssh(9, "kept"), ssh(5, "both"), ssh(2 - second / 2, "edge")], 2,
+                                 [ssh(8, "old"), ssh(5, "both"), ssh(2 + second / 2, "edge"),
+                                  ssh(2 + second / 2, "edge", "7")])
+        self.assertEqual(users, ["kept", "old", "both", "edge", "edge"])
+
+    def test_journal_start(self):
+        def start(*days):
+            procs = []
+            for day in days:
+                line = "" if day is None else json.dumps(dict(
+                    __REALTIME_TIMESTAMP=str(int((since + timedelta(days=day)).timestamp() * 1e6))))
+                procs.append(MagicMock(stdout=io.StringIO(line)))
+                procs[-1].__enter__.return_value = procs[-1]
+            with patch("subprocess.Popen", side_effect=procs):
+                return app["journal_start"](since)
+        self.assertEqual(start(-0.1, 0.1), since)
+        self.assertEqual(start(None, 5), since + timedelta(days=5))
+        self.assertEqual(start(-900, 5), since + timedelta(days=5))  # Wrong clock or a hole.
+        self.assertIsNone(start(None, None))
+
+    def test_damaged_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            line = b"2024-12-31T10:00:00Z host sshd[1]: Accepted password for ann from ::1 port 4\n"
+            data = gzip.compress(line * 5000)
+            Path(tmp, "auth.log").write_bytes(line)
+            Path(tmp, "auth.log.2.gz").write_bytes(data[:12] + b"\xff" * 8 + data[20:])
+            Path(tmp, "auth.log.3.gz").write_bytes(data[:20])
+            Path(tmp, "auth.log.4.gz").write_bytes(b"not gzip")
+            for path in Path(tmp).iterdir():
+                os.utime(path, (now.timestamp(), now.timestamp()))
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertGreaterEqual(len(list(app["files"](since, now, Path(tmp)))), 1)
+            self.assertEqual(err.getvalue().count("Damaged log"), 3)
 
     def test_invalid_days(self):
         for value in ("0", "-1", "no"):

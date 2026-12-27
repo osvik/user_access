@@ -11,8 +11,10 @@ import re
 from statistics import median
 import subprocess
 import sys
+import zlib
 
 UTC = timezone.utc
+QUIET = timedelta(days=1)  # A longer silence is treated as missing logs.
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 SYSLOG = re.compile(
     r"^(?P<date>[A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d|\d{4}-\S+) "
@@ -59,6 +61,15 @@ def log_date(value, now):
     raise ValueError("invalid syslog date")
 
 
+def lines(path):
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", errors="replace") as stream:
+        try:
+            yield from stream
+        except (EOFError, zlib.error, gzip.BadGzipFile) as error:
+            print("Damaged log %s, some entries are missing: %s" % (path, error), file=sys.stderr)
+
+
 def files(since, now, directory=Path("/var/log")):
     paths = [p for p in directory.glob("auth.log*")
              if re.fullmatch(r"auth\.log(?:\.\d+)?(?:\.gz)?", p.name) and p.is_file()]
@@ -68,19 +79,17 @@ def files(since, now, directory=Path("/var/log")):
         modified = datetime.fromtimestamp(path.stat().st_mtime, UTC)
         if modified < since:
             continue
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rt", errors="replace") as stream:
-            for line in stream:
-                match = SYSLOG.match(line)
-                if not match:
-                    continue
-                try:
-                    stamp = log_date(match["date"], min(now, modified))
-                except ValueError:
-                    continue
-                if since <= stamp <= now:
-                    # Text logs do not identify the sender; main() warns about it.
-                    yield stamp, match["tag"], match["pid"], match["msg"], True
+        for line in lines(path):
+            match = SYSLOG.match(line)
+            if not match:
+                continue
+            try:
+                stamp = log_date(match["date"], min(now, modified))
+            except ValueError:
+                continue
+            if since <= stamp <= now:
+                # Text logs do not identify the sender; main() warns about it.
+                yield stamp, match["tag"], match["pid"], match["msg"], True
 
 
 def verified(uid, exe, message):
@@ -150,6 +159,55 @@ def journal(since, now, include_cron_commands=False):
                        verified(entry.get("_UID"), entry.get("_EXE"), message))
         if proc.wait():
             raise OSError("journalctl failed")
+
+
+def journal_start(since):
+    """Return when journal coverage begins, no earlier than since, or None."""
+    # Per-user journals are kept for different periods, so only consult --system.
+    # Use --reverse because old versions ignore --until when given --lines.
+    stamps = []
+    for option in (["--reverse", "--until=@%d" % since.timestamp()],
+                   ["--since=@%d" % since.timestamp()]):
+        command = ["/usr/bin/journalctl", "--no-pager", "--quiet", "--output=json", "--system"]
+        with subprocess.Popen(command + option, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            line = proc.stdout.readline()
+            proc.kill()  # Only the first entry matters.
+        stamps.append(datetime.fromtimestamp(
+            int(json.loads(line)["__REALTIME_TIMESTAMP"]) / 1e6, UTC) if line else None)
+    before, after = stamps
+    if before and (after or datetime.now(UTC)) - before <= QUIET:
+        return since
+    return max(after, since) if after else None
+
+
+def auth_log(since, end, now, verbose, interactive):
+    """Return auth.log records from since until end, and when its coverage begins."""
+    first = None
+
+    def selected():
+        nonlocal first
+        # Look back further to tell a quiet period from a missing log.
+        for record in files(since - QUIET, now):
+            if record[0] < end:
+                first = min(first or record[0], record[0])
+                if record[0] >= since:
+                    yield record
+    records = candidates(selected(), verbose, interactive)
+    return records, first and max(first, since)
+
+
+def merge(records, earlier, first, start):
+    """Combine journal records with auth.log records from before the journal."""
+    if first is None:
+        return records
+    # User journals can predate the system journal and overlap with auth.log.
+    records = [r for r in records if r[0] >= start or r[0] < first]
+    # Both logs can hold the same message with slightly different timestamps.
+    margin = timedelta(seconds=2)
+    seen = {(r[2], r[3].strip()) for r in records if abs(r[0] - start) <= margin}
+    return records + [r for r in earlier if start - r[0] > margin
+                      or (r[2], r[3].strip()) not in seen]
 
 
 def cron_commands(records):
@@ -358,7 +416,7 @@ def main():
     parser.add_argument("days", nargs="?", type=int, default=14,
                         help="number of preceding 24-hour periods (default 14)")
     parser.add_argument("--source", choices=("auto", "journal", "files"), default="auto",
-                        help="auto tries the journal first, then /var/log/auth.log*")
+                        help="auto reads the journal, and /var/log/auth.log* for earlier dates")
     parser.add_argument("-n", "--no-cron", action="store_true", help="exclude cron sessions")
     parser.add_argument("-i", "--interactive", action="store_true",
                         help="only SSH shells, console/desktop logins and sudo with a logged TTY")
@@ -379,24 +437,39 @@ def main():
     include_cron_commands = (args.verbose or args.collapse) and not (args.no_cron or args.interactive)
     records = []
     journal_ok = False
+    covered = start = now  # Start of the known logs, and of the journal's share.
     if args.source != "files":
         try:
             records = candidates(journal(since, now, include_cron_commands), details, args.interactive)
+            covered = start = journal_start(since) or now
             journal_ok = True
         except (OSError, ValueError, KeyError) as error:
             if args.source == "journal":
                 parser.exit(1, "Cannot read journal: %s\n" % error)
             print("Cannot read journal: %s" % error, file=sys.stderr)
-    if args.source == "files" or (args.source == "auto" and not any(map(is_access, records))):
-        try:
-            records = candidates(files(since, now), details, args.interactive)
-            print("Note: auth.log does not identify senders. Any local user may have "
-                  "forged entries, and none are marked as unverified.", file=sys.stderr)
-        except (OSError, EOFError) as error:
-            if journal_ok and isinstance(error, FileNotFoundError):
-                print("No matching journal records and no auth.log files.", file=sys.stderr)
+    if args.source != "journal":
+        found = any(map(is_access, records))
+        if not found:
+            start = now
+        if start > since:
+            try:
+                earlier, first = auth_log(since, start, now, details, args.interactive)
+            except OSError as error:
+                if not journal_ok or not (found or isinstance(error, FileNotFoundError)):
+                    parser.exit(1, "Cannot read authentication logs: %s. Try sudo.\n" % error)
+                if not isinstance(error, FileNotFoundError):
+                    print("Cannot read authentication logs: %s" % error, file=sys.stderr)
             else:
-                parser.exit(1, "Cannot read authentication logs: %s. Try sudo.\n" % error)
+                records = merge(records, earlier, first, start)
+                covered = min(covered, first or covered)
+                if any(map(is_access, earlier)):
+                    print("Note: entries before %s come from auth.log, which does not identify "
+                          "senders.\nAny local user may have forged them, and none are marked as "
+                          "unverified." % start.isoformat(timespec="seconds"), file=sys.stderr)
+    if covered > since:
+        print("Warning: no logs found from %s to %s. Accesses in that period are missing."
+              % (since.isoformat(timespec="seconds"), covered.isoformat(timespec="seconds")),
+              file=sys.stderr)
     header = "DATE_TIME\tUSER\tCHANNEL"
     print(header + ("\tINITIATOR\tSOURCE\tCOMMAND" if args.verbose else ""))
     rows = events(records, args.no_cron, args.interactive, details)

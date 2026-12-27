@@ -117,11 +117,14 @@ which often lack cron commands.
   sessions on the same connection appear separately. Independent SFTP server
   messages can produce extra rows because they lack a shared connection ID.
   Treat rows as log evidence, not a count of unique visits.
-- The default reads the system journal first. If unavailable or no matching
-  records are found, it tries `/var/log/auth.log` and numbered rotations,
-  including gzip files. Sources are never merged. If the journal only covers
-  the latest boot, use `--source files` to check older records. Use
-  `--source journal` to query only the journal.
+- The default reads the system journal. If the journal starts later than the
+  requested period, `/var/log/auth.log` and its numbered rotations, including
+  gzip files, supply the earlier dates. They also replace a journal that is
+  unavailable or has no matching records. Use `--source journal` or
+  `--source files` to read only one of them.
+- A warning shows any part of the period before the first available log.
+  A system that was switched off then looks the same as one with missing logs.
+  Gaps after the first available log are not detected.
 - Missing, rotated-away or disabled logs cannot be recovered. Jobs without
   a recorded session opening, such as some systemd services, may be absent.
   Traditional syslog dates use local time and an inferred year based on file
