@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
-app = runpy.run_path(str(Path(__file__).with_name("user_acess")))
+app = runpy.run_path(str(Path(__file__).with_name("user_access")))
 now = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
 since = now - timedelta(days=14)
 
@@ -27,7 +27,7 @@ class ReportTests(unittest.TestCase):
                 for i, (tag, pid, msg) in enumerate(messages)]
         out = io.StringIO()
         with patch.dict(app["main"].__globals__, journal=MagicMock(return_value=logs)), \
-                patch("sys.argv", ["user_acess", "--source", "journal", *args]), redirect_stdout(out):
+                patch("sys.argv", ["user_access", "--source", "journal", *args]), redirect_stdout(out):
             app["main"]()
         return [line.split("\t")[1:] for line in out.getvalue().splitlines()]
 
@@ -169,7 +169,7 @@ class ReportTests(unittest.TestCase):
                                        SYSLOG_IDENTIFIER="sshd", _PID="1",
                                        MESSAGE="Accepted password for ann from ::1 port 42"))]
         out = io.StringIO()
-        with patch("subprocess.Popen", return_value=proc) as call, patch("sys.argv", ["user_acess"]), \
+        with patch("subprocess.Popen", return_value=proc) as call, patch("sys.argv", ["user_access"]), \
                 patch.dict(app["main"].__globals__, datetime=MagicMock(wraps=datetime)), redirect_stdout(out):
             app["main"].__globals__["datetime"].now.return_value = now
             app["main"]()
@@ -182,7 +182,7 @@ class ReportTests(unittest.TestCase):
             (since, "sudo", "8", "pam_unix(sudo:session): session opened for user root")])
         with patch("subprocess.Popen", side_effect=FileNotFoundError("no journalctl")), \
                 patch.dict(app["main"].__globals__, files=logs), \
-                patch("sys.argv", ["user_acess", "7"]), \
+                patch("sys.argv", ["user_access", "7"]), \
                 redirect_stdout(out), redirect_stderr(io.StringIO()):
             app["main"]()
         start, end = logs.call_args[0]
@@ -191,7 +191,7 @@ class ReportTests(unittest.TestCase):
 
     def test_invalid_days(self):
         for value in ("0", "-1", "no"):
-            with patch("sys.argv", ["user_acess", value]), redirect_stderr(io.StringIO()), \
+            with patch("sys.argv", ["user_access", value]), redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit) as error:
                 app["main"]()
             self.assertEqual(error.exception.code, 2)

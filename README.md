@@ -1,4 +1,4 @@
-# user_acess
+# user_access
 
 Report successful SSH authentications and session openings for all accounts,
 including root and service accounts. Run from Bash or another shell on Debian
@@ -6,20 +6,20 @@ including root and service accounts. Run from Bash or another shell on Debian
 packages are needed.
 
 ```sh
-sudo ./user_acess                 # last 14 days
-sudo ./user_acess 7               # last 7 × 24 hours
-sudo ./user_acess 30 --source files
-sudo ./user_acess 1 --verbose
-sudo ./user_acess 7 --no-cron --verbose
-sudo ./user_acess --interactive
-sudo ./user_acess 14 --verbose --no-cron --collapse
-sudo ./user_acess 14 --exclude mysql:su-l:uid=0
-sudo ./user_acess 14 --exclude-user mysql
+sudo ./user_access                 # last 14 days
+sudo ./user_access 7               # last 7 × 24 hours
+sudo ./user_access 30 --source files
+sudo ./user_access 1 --verbose
+sudo ./user_access 7 --no-cron --verbose
+sudo ./user_access --interactive
+sudo ./user_access 14 --verbose --no-cron --collapse
+sudo ./user_access 14 --exclude mysql:su-l:uid=0
+sudo ./user_access 14 --exclude-user mysql
 ```
 
 To install a system-wide copy, run
-`sudo install -m 0755 -o root -g root user_acess /usr/local/bin/user_acess`.
-Then use `sudo user_acess 7`.
+`sudo install -m 0755 -o root -g root user_access /usr/local/bin/user_access`.
+Then use `sudo user_access 7`.
 
 Output is tab-separated, oldest first, with ISO 8601 timestamps in UTC.
 For example,
@@ -104,4 +104,4 @@ which often lack cron commands.
   modification time. Copied files and daylight-saving changes can be ambiguous.
   Log messages are not tamper-proof.
 
-Run the fixture tests with `python3 -B test_user_acess.py`.
+Run the fixture tests with `python3 -B test_user_access.py`.
