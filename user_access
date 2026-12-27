@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 import gzip
 import json
 from pathlib import Path
+import pwd
 import re
 from statistics import median
 import subprocess
@@ -30,6 +31,14 @@ INTERACTIVE = {"ssh-shell", "login", "remote", "gdm-password", "gdm-autologin",
                "gdm-fingerprint", "gdm-smartcard", "lightdm", "lightdm-autologin",
                "sddm", "sddm-autologin", "xdm", "lxdm"}
 SSH = {"sshd", "sshd-session", "sshd-auth"}
+SUDO_SERVICES = {"sudo", "sudo-i"}
+# Programs that legitimately log accesses while running with a user's UID.
+SETUID_PROGRAMS = {"/usr/bin/su", "/bin/su", "/usr/bin/sudo", "/usr/bin/sudo.ws",
+                   "/usr/bin/sudo-rs", "/usr/lib/cargo/bin/sudo", "/usr/lib/cargo/bin/su",
+                   "/usr/bin/pkexec", "/usr/bin/doas"}
+SETUID_SERVICES = SUDO_SERVICES | {"su", "su-l", "polkit-1", "doas"}
+SSH_PROGRAMS = {"/usr/sbin/sshd", "/usr/lib/openssh/sshd-session",
+                "/usr/lib/openssh/sftp-server", "/usr/lib/sftp-server"}
 
 
 def log_date(value, now):
@@ -68,7 +77,40 @@ def files(since, now, directory=Path("/var/log")):
                 except ValueError:
                     continue
                 if since <= stamp <= now:
-                    yield stamp, match["tag"], match["pid"], match["msg"]
+                    # Text logs do not identify the sender; main() warns about it.
+                    yield stamp, match["tag"], match["pid"], match["msg"], True
+
+
+def verified(uid, exe, message):
+    """Check a message against the sender recorded by the kernel and journald.
+
+    Root is trusted. The executable alone proves little, because a user can log
+    a message and then run su. Other senders may only speak for their own UID.
+    """
+    if uid == "0":
+        return True
+    if not isinstance(uid, str) or not isinstance(exe, str):
+        return False
+    try:
+        sender = pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, ValueError, OverflowError):
+        return False
+    if exe.endswith(" (deleted)"):  # The package was upgraded while running.
+        exe = exe[:-len(" (deleted)")]
+    if exe in SETUID_PROGRAMS:
+        pam = PAM.match(message)
+        if pam:
+            by = CALLER.match(message, pam.end())
+            return bool(by and pam[1] in SETUID_SERVICES
+                        and by[2] == uid and by[1] in ("", sender))
+        detail = SUDO.match(message)
+        return bool(detail and detail[1] == sender)
+    if exe in SSH_PROGRAMS:
+        # The monitor logs authentication as root; only session details
+        # come from processes running as the user.
+        start, sftp = START.match(message), SFTP.match(message)
+        return bool((start and start[2] == sender) or (sftp and sftp[1] == sender))
+    return False
 
 
 def journal(since, now, include_cron_commands=False):
@@ -92,7 +134,8 @@ def journal(since, now, include_cron_commands=False):
                 tag = ""
             stamp = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1e6, UTC)
             if since <= stamp <= now:
-                yield stamp, tag, entry.get("_PID"), message
+                yield (stamp, tag, entry.get("_PID"), message,
+                       verified(entry.get("_UID"), entry.get("_EXE"), message))
         if proc.wait():
             raise OSError("journalctl failed")
 
@@ -102,7 +145,9 @@ def cron_commands(records):
     # when several jobs for the same account start in the same second.
     recent = defaultdict(list)
     matches = defaultdict(list)
-    for i, (stamp, tag, _, message) in enumerate(records):
+    for i, (stamp, tag, _, message, trusted) in enumerate(records):
+        if not trusted:
+            continue
         pam = PAM.match(message)
         cmd = CRON.match(message) if tag.lower() in CRON_SERVICES else None
         if pam and pam[1] in CRON_SERVICES:
@@ -133,8 +178,8 @@ def events(records, no_cron=False, interactive=False, verbose=False):
     rows = []
     connections = {}
     processes = {}
-    for i, (stamp, tag, pid, message) in enumerate(records):
-        if tag in ("sudo", "sudo-i") and pid and (verbose or interactive):
+    for i, (stamp, tag, pid, message, trusted) in enumerate(records):
+        if trusted and tag in SUDO_SERVICES and pid and (verbose or interactive):
             detail = SUDO.match(message)
             if detail:
                 sudo[pid, detail[3]] = (stamp, detail)
@@ -148,7 +193,7 @@ def events(records, no_cron=False, interactive=False, verbose=False):
             terminal = False
             if service in SSH:
                 previous = processes.get((pid, user))
-                if pid and previous and stamp - previous < timedelta(minutes=1):
+                if trusted and pid and previous and stamp - previous < timedelta(minutes=1):
                     continue
                 service = "ssh"
             elif service == "systemd-user":
@@ -166,15 +211,16 @@ def events(records, no_cron=False, interactive=False, verbose=False):
                         if not caller or caller.startswith("uid=") or caller == detail[1]:
                             caller, command = detail[1], detail[4]
                             terminal = bool(re.match(r"TTY=(?:/dev/)?(?:pts/\d+|tty\w+|console)\s", detail[2]))
-            rows.append((stamp, user, service, caller, host, command, terminal))
+            rows.append((stamp, user, service, caller, host, command, terminal, trusted))
         elif tag in SSH:
             accepted = ACCEPT.match(message)
             start = START.match(message)
             if accepted:
                 user, host, port = accepted.groups()
-                processes[pid, user] = stamp
-                connections[user, host, port] = len(rows)
-                rows.append((stamp, user, "ssh", "", host, "", False))
+                if trusted:  # A forged record must not hide or replace a real one.
+                    processes[pid, user] = stamp
+                    connections[user, host, port] = len(rows)
+                rows.append((stamp, user, "ssh", "", host, "", False, trusted))
             elif start:
                 kind, user, host, port = start.groups()
                 if kind.startswith(("subsystem 'sftp'", 'subsystem "sftp"')) or (
@@ -188,26 +234,34 @@ def events(records, no_cron=False, interactive=False, verbose=False):
                     channel = "ssh-subsystem"
                 # Replace only the first connection record. Multiplexed
                 # sessions on this connection are separate accesses.
-                index = connections.pop((user, host, port), None)
+                index = connections.pop((user, host, port), None) if trusted else None
                 if index is not None:
                     rows[index] = None
                 # OpenSSH usually logs only the session type.
                 command = ""
                 if kind.startswith(("command ", "forced-command ")) and "'" in kind:
                     command = kind.split("'", 1)[1].rsplit("'", 1)[0]
-                rows.append((stamp, user, channel, "", host, command, False))
+                rows.append((stamp, user, channel, "", host, command, False, trusted))
         elif tag in ("internal-sftp", "sftp-server"):
             opened = SFTP.match(message)
             if opened:
                 host = message[opened.end():].split()
-                rows.append((stamp, opened[1], "sftp", "", host[0].strip("[]") if host else "", "", False))
+                rows.append((stamp, opened[1], "sftp", "", host[0].strip("[]") if host else "", "",
+                             False, trusted))
     for row in rows:
-        if row and (not interactive or row[2] in INTERACTIVE or row[6]):
-            yield row[:6] if verbose else row[:3]
+        if not row:
+            continue
+        stamp, user, channel, *extra, terminal, trusted = row
+        # Without a trusted sender, the terminal of a sudo session is unknown.
+        if (not interactive or channel in INTERACTIVE or terminal
+                or (not trusted and channel in SUDO_SERVICES)):
+            if not trusted:
+                channel += "-unverified"
+            yield (stamp, user, channel, *extra) if verbose else (stamp, user, channel)
 
 
 def is_access(record):
-    _, tag, _, message = record
+    _, tag, _, message, _ = record
     return (PAM.match(message)
             or (tag in SSH and (ACCEPT.match(message) or START.match(message)))
             or (tag in ("internal-sftp", "sftp-server") and SFTP.match(message)))
@@ -217,9 +271,9 @@ def candidates(records, verbose=False, interactive=False):
     # Discard failures, session closures and unrelated log traffic before sorting.
     selected = []
     for record in records:
-        _, tag, _, message = record
-        if ((verbose and tag.lower() in CRON_SERVICES and CRON.match(message))
-                or ((verbose or interactive) and tag in ("sudo", "sudo-i") and SUDO.match(message))
+        _, tag, _, message, trusted = record
+        if ((trusted and verbose and tag.lower() in CRON_SERVICES and CRON.match(message))
+                or (trusted and (verbose or interactive) and tag in ("sudo", "sudo-i") and SUDO.match(message))
                 or is_access(record)):
             selected.append(record)
     return selected
@@ -323,6 +377,8 @@ def main():
     if args.source == "files" or (args.source == "auto" and not any(map(is_access, records))):
         try:
             records = candidates(files(since, now), details, args.interactive)
+            print("Note: auth.log does not identify senders. Any local user may have "
+                  "forged entries, and none are marked as unverified.", file=sys.stderr)
         except (OSError, EOFError) as error:
             if journal_ok and isinstance(error, FileNotFoundError):
                 print("No matching journal records and no auth.log files.", file=sys.stderr)

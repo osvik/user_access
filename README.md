@@ -35,6 +35,24 @@ DATE_TIME	USER	CHANNEL
 2026-02-03T09:20:01+00:00	backup	cron
 ```
 
+## Unverified entries
+
+Any local user can write messages that look like logins. In journal mode, the
+tool compares each message with the sender's UID and program recorded by the
+journal. It adds `-unverified` to the channel, as in `ssh-unverified`, when they
+do not support the claim.
+
+- Messages from root processes are trusted. Other senders are trusted only for
+  known programs such as `su`, `sudo` and `sshd`, and only about their own
+  account. Users can still forge entries about their own activity.
+- An unverified entry is not always forged. For example, the journal may not
+  have recorded the program, or someone may have used `su` to change account
+  before running `sudo`.
+- Unverified entries never replace real ones, supply commands or get collapsed.
+  To exclude them with `--exclude`, use the full channel name.
+- `auth.log` does not record senders, so file mode cannot mark forged entries.
+  The tool prints a note when it reads those files.
+
 ## Optional filters and details
 
 - `-n`, `--no-cron` hides `cron` and `crond` sessions. Other automation, such

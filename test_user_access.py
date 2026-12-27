@@ -17,14 +17,14 @@ since = now - timedelta(days=14)
 
 class ReportTests(unittest.TestCase):
     def report(self, messages):
-        records = [(since + timedelta(seconds=i), tag, pid, msg)
+        records = [(since + timedelta(seconds=i), tag, pid, msg, True)
                    for i, (tag, pid, msg) in enumerate(messages)]
         return [(user, channel) for _, user, channel in app["events"](
             app["candidates"](reversed(records)))]
 
     def cli(self, messages, *args):
-        logs = [(since + timedelta(seconds=i), tag, pid, msg)
-                for i, (tag, pid, msg) in enumerate(messages)]
+        logs = [(since + timedelta(seconds=i), tag, pid, msg, not untrusted)
+                for i, (tag, pid, msg, *untrusted) in enumerate(messages)]
         out = io.StringIO()
         with patch.dict(app["main"].__globals__, journal=MagicMock(return_value=logs)), \
                 patch("sys.argv", ["user_access", "--source", "journal", *args]), redirect_stdout(out):
@@ -174,7 +174,7 @@ class ReportTests(unittest.TestCase):
         proc.__enter__.return_value = proc
         proc.wait.return_value = 0
         proc.stdout = [json.dumps(dict(__REALTIME_TIMESTAMP=str(int(since.timestamp()*1e6)),
-                                       SYSLOG_IDENTIFIER="sshd", _PID="1",
+                                       SYSLOG_IDENTIFIER="sshd", _PID="1", _UID="0",
                                        MESSAGE="Accepted password for ann from ::1 port 42"))]
         out = io.StringIO()
         with patch("subprocess.Popen", return_value=proc) as call, patch("sys.argv", ["user_access"]), \
@@ -187,7 +187,7 @@ class ReportTests(unittest.TestCase):
     def test_journal_malformed_tags(self):
         stamp = str(int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1e6))
         def entry(message, **tags):
-            return json.dumps(dict(__REALTIME_TIMESTAMP=stamp, _PID="1", MESSAGE=message, **tags))
+            return json.dumps(dict(__REALTIME_TIMESTAMP=stamp, _PID="1", _UID="0", MESSAGE=message, **tags))
         pam = "pam_unix(su:session): session opened for user bob by (uid=0)"
         lines = [entry("x", SYSLOG_IDENTIFIER=["sshd", "sudo"]), entry("x", SYSLOG_IDENTIFIER=[1, 65]),
                  entry("x", SYSLOG_IDENTIFIER=None), entry("x", _COMM=[1, 65]), entry("x", _COMM=None),
@@ -205,10 +205,69 @@ class ReportTests(unittest.TestCase):
             users = [line.split("\t")[1] for line in out.getvalue().splitlines()[1:]]
             self.assertEqual(users, [] if option == "--interactive" else ["bob", "ann"])
 
+    def test_verified(self):
+        pam = "pam_unix(%s:session): session opened for user root(uid=0) by %s(uid=%s)"
+        accept = "Accepted password for ann from ::1 port 42"
+        start = "Starting session: shell on pts/0 for %s from ::1 port 42 id 0"
+        su, sudo, sshd = "/usr/bin/su", "/usr/bin/sudo", "/usr/sbin/sshd"
+        good = [("0", None, accept), ("0", "/usr/sbin/cron", pam % ("cron", "", 0)),
+                ("1001", su, pam % ("su-l", "ann", 1001)), ("1001", sudo, pam % ("sudo", "", 1001)),
+                ("1001", sudo + " (deleted)", pam % ("sudo", "ann", 1001)),
+                ("1001", sudo, " ann : PWD=/ ; USER=root ; COMMAND=/bin/true"),
+                ("1001", sshd, start % "ann"),
+                ("1001", "/usr/lib/openssh/sftp-server", "session opened for local user ann from [::1]")]
+        bad = [(None, None, accept), ("1001", None, pam % ("su", "ann", 1001)),
+               ("1001", "/usr/bin/logger", pam % ("su", "ann", 1001)),
+               ("1001", "/home/ann/usr/bin/su", pam % ("su", "ann", 1001)),
+               ("1001", su, pam % ("sshd", "ann", 1001)), ("1001", su, pam % ("su", "", 0)),
+               ("1001", su, pam % ("su", "bob", 1001)), ("1001", su, pam % ("su", "bob", 1002)),
+               ("1001", sudo, " bob : PWD=/ ; USER=root ; COMMAND=/bin/true"),
+               ("1001", sshd, accept), ("1001", sshd, start % "root"),
+               ("4242", su, pam % ("su", "", 4242))]
+        def account(uid):
+            return MagicMock(pw_name={1001: "ann", 1002: "bob"}[uid])
+        with patch("pwd.getpwuid", account):
+            for case in good:
+                self.assertIs(app["verified"](*case), True, case)
+            for case in bad:
+                self.assertIs(app["verified"](*case), False, case)
+
+    def test_forged_records(self):
+        accept = "Accepted password for ann from ::1 port 42"
+        start = "Starting session: shell on pts/0 for ann from ::1 port 42 id 0"
+        pam = "pam_unix(%s:session): session opened for user %s by (uid=0)"
+        real = [("sshd", "1", accept), ("sshd", "1", pam % ("sshd", "ann"))]
+        # Forged records are marked, and never replace or suppress real ones.
+        self.assertEqual(self.cli(real + [("sshd", "9", start, "forged")])[1:],
+                         [["ann", "ssh"], ["ann", "ssh-shell-unverified"]])
+        self.assertEqual(self.cli([("sshd", "1", accept, "forged"), real[1]])[1:],
+                         [["ann", "ssh-unverified"], ["ann", "ssh"]])
+        self.assertEqual(self.cli([("x", "1", pam % ("su", "root"), "forged")] * 6, "--collapse",
+                                  "--exclude", "root:su:uid=0")[1:], [["root", "su-unverified"]] * 6)
+        self.assertEqual(self.cli([("x", "1", pam % ("sudo", "root"), "forged")], "-i")[1:],
+                         [["root", "sudo-unverified"]])
+        self.assertEqual(self.cli([
+            ("sudo", "1", " eve : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/fake", "forged"),
+            ("sudo", "1", pam % ("sudo", "root")),
+            ("CRON", "2", pam % ("cron", "root")), ("CRON", "3", "(root) CMD (real)"),
+            ("CRON", "4", "(root) CMD (fake)", "forged")], "-v")[1:],
+            [["root", "sudo", "uid=0", "-", "-"], ["root", "cron", "-", "-", "real"]])
+
+    def test_journal_sender(self):
+        entry = dict(__REALTIME_TIMESTAMP=str(int(since.timestamp() * 1e6)), _PID="1", _UID="1001",
+                     _EXE="/usr/bin/logger", SYSLOG_IDENTIFIER="sshd",
+                     MESSAGE="Accepted password for root from ::1 port 42")
+        proc = MagicMock(stdout=[json.dumps(entry), json.dumps(dict(entry, _UID="0"))])
+        proc.__enter__.return_value = proc
+        proc.wait.return_value = 0
+        with patch("subprocess.Popen", return_value=proc), \
+                patch("pwd.getpwuid", return_value=MagicMock(pw_name="ann")):
+            self.assertEqual([r[-1] for r in app["journal"](since, now)], [False, True])
+
     def test_journal_unavailable(self):
         out = io.StringIO()
         logs = MagicMock(return_value=[
-            (since, "sudo", "8", "pam_unix(sudo:session): session opened for user root")])
+            (since, "sudo", "8", "pam_unix(sudo:session): session opened for user root", True)])
         with patch("subprocess.Popen", side_effect=FileNotFoundError("no journalctl")), \
                 patch.dict(app["main"].__globals__, files=logs), \
                 patch("sys.argv", ["user_access", "7"]), \
