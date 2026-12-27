@@ -57,12 +57,12 @@ do not support the claim.
 
 - `-n`, `--no-cron` hides `cron` and `crond` sessions. Other automation, such
   as a scheduled `su-l` invocation, can still appear.
-- `-i`, `--interactive` selects logged SSH shells, console logins, common desktop
+- `-i`, `--interactive` selects SSH shells and terminals, console logins, common desktop
   logins (including autologin), and sudo sessions with a logged terminal.
   These are clues to interactive use. Automation can also use a terminal.
   Generic `ssh` rows, SSH commands, SFTP and `su` sessions are excluded.
   A real SSH login may therefore be missing if the server only logged
-  authentication. Use `--no-cron` for a broader review.
+  authentication and has no login records. Use `--no-cron` for a broader review.
 - `-v`, `--verbose` adds `INITIATOR`, `SOURCE` and `COMMAND` to the same rows.
   A dash means unavailable or ambiguous. **Commands may contain secrets.**
   Review the output before sharing it.
@@ -124,6 +124,16 @@ which often lack cron commands.
   gzip files, supply the earlier dates. They also replace a journal that is
   unavailable or has no matching records. Use `--source journal` or
   `--source files` to read only one of them.
+- By default, the tool also reads the login records behind the `last` command:
+  `/var/log/wtmp` and its rotations, or `/var/log/wtmp.db` on Debian 13 and
+  other systems that use wtmpdb. `--source journal` and `--source files` skip them.
+  - `ssh-tty` means an SSH login opened a terminal. Records are matched by
+    user, address and time, so simultaneous logins from one address can be
+    confused. A command run with `ssh -t` also opens a terminal.
+  - `login-record` means the login appears only in these records. It can be an
+    extra terminal on a shared connection, a login from before the
+    first available log, or one missing from the logs.
+  - They do not include SFTP or SSH commands without a terminal.
 - A warning shows any part of the period before the first available log.
   A system that was switched off then looks the same as one with missing logs.
   Gaps after the first available log are not detected.

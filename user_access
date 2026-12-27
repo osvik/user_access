@@ -1,14 +1,17 @@
 #!/usr/bin/python3 -I
 """Report successful authentication and session openings in local Linux logs."""
 import argparse
+from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 import gzip
+import ipaddress
 import json
 from pathlib import Path
 import pwd
 import re
 from statistics import median
+import struct
 import subprocess
 import sys
 import zlib
@@ -34,9 +37,13 @@ CONTINUED = re.compile(r"^(?:\s*(\S+)\s+:\s+\(command continued\)|\[\.\.\.\] )")
 TERMINAL = re.compile(r"(?:/dev/)?(?:pts/\d+|tty\w+|console)")
 CRON = re.compile(r"^\((\S+)\) CMD \((.*)\)$")
 CRON_SERVICES = {"cron", "crond"}
-INTERACTIVE = {"ssh-shell", "login", "remote", "gdm-password", "gdm-autologin",
+INTERACTIVE = {"ssh-shell", "ssh-tty", "login-record", "login", "remote", "gdm-password", "gdm-autologin",
                "gdm-fingerprint", "gdm-smartcard", "lightdm", "lightdm-autologin",
                "sddm", "sddm-autologin", "xdm", "lxdm"}
+# struct utmp with 32-bit times (x86 and others) or 64-bit times (such as arm64):
+# type, line, user, seconds, microseconds, address.
+UTMP_LAYOUTS = [struct.Struct("=h6x32s4x32s256x8xII16s20x"),
+                struct.Struct("=h6x32s4x32s256x12xQQ16s24x")]
 SSH = {"sshd", "sshd-session", "sshd-auth"}
 SUDO_SERVICES = {"sudo", "sudo-i"}
 # Programs that legitimately log accesses while running with a user's UID.
@@ -201,6 +208,124 @@ def auth_log(since, end, now, verbose, interactive):
     return records, first and max(first, since)
 
 
+def address(value):
+    """Normalize an IP address given as text or bytes, or return None."""
+    try:
+        ip = ipaddress.ip_address(value.split("%")[0] if isinstance(value, str) else value)
+    except ValueError:
+        return None
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
+def wtmp_logins(data):
+    """Read the traditional binary format."""
+    def valid(layout):
+        usable = data[:len(data) // layout.size * layout.size]
+        entries = list(layout.iter_unpack(usable))
+        good = [e for e in entries if 0 <= e[0] <= 9 and e[4] < 1000000]
+        return len(good) / max(1, len(entries)), good
+    for kind, line, user, seconds, micros, addr in max(map(valid, UTMP_LAYOUTS), key=lambda v: v[0])[1]:
+        if kind != 7:  # USER_PROCESS
+            continue
+        line, user = (v.split(b"\0")[0].decode(errors="replace") for v in (line, user))
+        # Terminal emulators may record any host name for their own user, but
+        # they leave the binary address empty.
+        host = (address(addr[:4] if not any(addr[4:]) else addr) or "") if any(addr) else ""
+        yield seconds * 1000000 + micros, user, line, host, ""
+
+
+def wtmpdb_logins(path):
+    """Read the SQLite format used since Debian 13."""
+    import sqlite3  # Only needed on newer systems.
+    try:
+        database = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            rows = database.execute("SELECT Login, User, TTY, RemoteHost, Service FROM wtmp WHERE Type = 3").fetchall()
+        finally:
+            database.close()
+    except sqlite3.Error as error:
+        raise ValueError(error)
+    for micros, user, line, host, service in rows:
+        # Imported records may name a display or terminal program as the host.
+        if not re.fullmatch(r"[\w.%-][\w.:%-]*|::[\w.:%-]*", host or ""):
+            host = ""
+        yield micros, user, line or "", host, service or ""
+
+
+def login_records(since, now, paths=None):
+    """Return logins recorded in wtmp or wtmpdb: (time, user, terminal, host, service)."""
+    if paths is None:
+        paths = [*Path("/var/log").glob("wtmp*"), Path("/var/lib/wtmpdb/wtmp.db")]
+    found = {}
+    for path in sorted({p.resolve() for p in paths if p.is_file()}):
+        try:
+            if datetime.fromtimestamp(path.stat().st_mtime, UTC) < since:
+                continue
+            with open(path, "rb") as stream:
+                magic = stream.read(16)
+            if magic == b"SQLite format 3\0":
+                logins = wtmpdb_logins(path)
+            else:
+                data = gzip.open(path).read() if magic[:2] == b"\x1f\x8b" else path.read_bytes()
+                if data.startswith(b"SQLite format 3\0"):
+                    raise ValueError("compressed databases are not supported")
+                logins = wtmp_logins(data)
+            for micros, user, line, host, service in logins:
+                stamp = datetime.fromtimestamp(micros / 1e6, UTC)
+                line = line[5:] if line.startswith("/dev/") else line
+                # Without a host or service, a pseudo-terminal is just a terminal window.
+                if since <= stamp <= now and user and (host or service or not line.startswith("pts/")):
+                    # Upgraded systems can keep the same login in both formats.
+                    found.setdefault((micros // 1000000, user, line), (stamp, user, line, host, service))
+        except (OSError, EOFError, ValueError, OverflowError, ImportError, zlib.error) as error:
+            print("Cannot read login records in %s: %s" % (path, error), file=sys.stderr)
+    return sorted(found.values())
+
+
+def add_logins(rows, logins, covered):
+    """Mark SSH rows that had a terminal, and add logins missing from the logs."""
+    by_user = defaultdict(list)
+    for i, row in enumerate(rows):
+        if row[7]:
+            by_user[row[1]].append((row[0], i))
+    used = set()
+    added = []
+    for stamp, user, line, host, service in logins:
+        if service == "systemd-user" or service in CRON_SERVICES:
+            continue
+        terminal = line.startswith("pts/")
+        remote = bool(host) and terminal and service in ("", "sshd")
+        if service == "sshd":
+            channel = "ssh-tty" if terminal else "ssh"
+        else:
+            channel = service or "login-record"
+        entries = by_user[user]
+        # Take the closest unused row from the preceding minute. Text logs may
+        # drop fractions of a second, and clocks are read at different moments.
+        for j in range(bisect_left(entries, (stamp + timedelta(seconds=2),)) - 1, -1, -1):
+            when, i = entries[j]
+            if stamp - when > timedelta(minutes=1):
+                j = -1
+                break
+            row = rows[i]
+            if remote or service == "sshd":
+                peer = address(host)
+                same = (row[2] in ("ssh", "ssh-shell", "ssh-command", "login", "remote")
+                        and (not row[4] or peer is None or address(row[4]) == peer))
+            else:
+                same = row[2] == channel
+            if same and i not in used:
+                used.add(i)
+                if remote and row[2] == "ssh":
+                    rows[i] = (*row[:2], "ssh-tty", row[3], row[4] or host, *row[5:])
+                break
+        else:
+            j = -1
+        if j < 0 and (remote or stamp < covered):
+            added.append((stamp, user, channel, "", host, "", False, True))
+    return sorted(rows + added, key=lambda row: row[0]) if added else rows
+
+
 def merge(records, earlier, first, start):
     """Combine journal records with auth.log records from before the journal."""
     if first is None:
@@ -245,7 +370,7 @@ def cron_commands(records):
     return result
 
 
-def events(records, no_cron=False, interactive=False, verbose=False):
+def events(records, no_cron=False, interactive=False, verbose=False, logins=(), covered=None):
     records = sorted(records, key=lambda record: record[0])
     commands = cron_commands(records) if verbose and not (no_cron or interactive) else {}
     sudo = {}
@@ -334,6 +459,8 @@ def events(records, no_cron=False, interactive=False, verbose=False):
                 host = message[opened.end():].split()
                 rows.append((stamp, opened[1], "sftp", "", host[0].strip("[]") if host else "", "",
                              False, trusted))
+    if logins:
+        rows = add_logins(rows, logins, covered)
     for row in rows:
         stamp, user, channel, *extra, terminal, trusted = row
         # Without a trusted sender, the terminal of a sudo session is unknown.
@@ -430,10 +557,10 @@ def main():
     parser.add_argument("days", nargs="?", type=int, default=14,
                         help="number of preceding 24-hour periods (default 14)")
     parser.add_argument("--source", choices=("auto", "journal", "files"), default="auto",
-                        help="auto reads the journal, and /var/log/auth.log* for earlier dates")
+                        help="auto reads the journal, /var/log/auth.log* for earlier dates, and login records")
     parser.add_argument("-n", "--no-cron", action="store_true", help="exclude cron sessions")
     parser.add_argument("-i", "--interactive", action="store_true",
-                        help="only SSH shells, console/desktop logins and sudo with a logged TTY")
+                        help="only SSH shells and terminals, console/desktop logins and sudo with a logged TTY")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="include initiator, source and command when logged (may contain secrets)")
     parser.add_argument("-c", "--collapse", action="store_true",
@@ -480,13 +607,15 @@ def main():
                     print("Note: entries before %s come from auth.log, which does not identify "
                           "senders.\nAny local user may have forged them, and none are marked as "
                           "unverified." % start.isoformat(timespec="seconds"), file=sys.stderr)
+    logins = login_records(since, now) if args.source == "auto" else []
     if covered > since:
-        print("Warning: no logs found from %s to %s. Accesses in that period are missing."
-              % (since.isoformat(timespec="seconds"), covered.isoformat(timespec="seconds")),
-              file=sys.stderr)
+        print("Warning: no logs found from %s to %s. %s"
+              % (since.isoformat(timespec="seconds"), covered.isoformat(timespec="seconds"),
+                 "Only login records cover that period." if logins and logins[0][0] < covered
+                 else "Accesses in that period are missing."), file=sys.stderr)
     header = "DATE_TIME\tUSER\tCHANNEL"
     print(header + ("\tINITIATOR\tSOURCE\tCOMMAND" if args.verbose else ""))
-    rows = events(records, args.no_cron, args.interactive, details)
+    rows = events(records, args.no_cron, args.interactive, details, logins, covered)
     rows = (row for row in rows if row[1].isprintable() and row[2].isprintable()
             and row[1] not in args.exclude_user
             and (not args.exclude or (row[1], row[2], row[3] or "-") not in args.exclude))

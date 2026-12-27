@@ -6,11 +6,15 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
 app = runpy.run_path(str(Path(__file__).with_name("user_access")))
+read_logins = app["login_records"]
+app["main"].__globals__["login_records"] = lambda since, now: []  # Not this machine's.
 now = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
 since = now - timedelta(days=14)
 
@@ -411,6 +415,102 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(start(None, 5), since + timedelta(days=5))
         self.assertEqual(start(-900, 5), since + timedelta(days=5))  # Wrong clock or a hole.
         self.assertIsNone(start(None, None))
+
+    def test_login_record_files(self):
+        def utmp(kind, line, user, host, addr=b"", big=False, when=now):
+            return struct.pack("=hxxi32s4s32s256shh" + ("qqq" if big else "iii") + "16s20x" + ("4x" if big else ""),
+                               kind, 9, line, b"", user, host, 0, 0, 0,
+                               int(when.timestamp()) - 60, 5, addr)
+        stamp = now - timedelta(seconds=60) + timedelta(microseconds=5)
+        v4, v6 = bytes([192, 0, 2, 1]), bytes.fromhex("20010db8" + "0" * 23 + "1")
+        expected = [(stamp, "ann", "pts/0", "192.0.2.1", ""), (stamp, "bob", "pts/1", "2001:db8::1", ""),
+                    (stamp, "joe", "tty1", "", "")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path, packed, db = Path(tmp, "wtmp"), Path(tmp, "wtmp.1.gz"), Path(tmp, "wtmp.db")
+            for big in (False, True):
+                data = b"".join([
+                    utmp(2, b"~", b"reboot", b"6.1", big=big), utmp(7, b"pts/0", b"ann", b"192.0.2.1", v4, big),
+                    utmp(8, b"pts/0", b"", b"", big=big), utmp(7, b"pts/1", b"bob", b"host.example", v6, big),
+                    utmp(7, b"tty1", b"joe", b"", big=big), utmp(7, b"pts/2", b"eve", b"192.0.2.9", big=big),
+                    utmp(7, b"pts/3", b"old", b"", v4, big, since)])
+                self.assertEqual(len(data), 7 * (400 if big else 384))
+                path.write_bytes(data + b"torn")
+                with gzip.open(packed, "wb") as stream:
+                    stream.write(data)
+                for file in (path, packed):
+                    os.utime(file, (now.timestamp(), now.timestamp()))
+                self.assertEqual(read_logins(since, now, [path]), expected)
+                self.assertEqual(read_logins(since, now, [path, packed]), expected)
+            micros = int(now.timestamp()) * 1000000 - 60000000 + 5
+            database = sqlite3.connect(str(db))
+            database.execute("CREATE TABLE wtmp(ID INTEGER PRIMARY KEY, Type INTEGER, User TEXT, "
+                             "Login INTEGER, Logout INTEGER, TTY TEXT, RemoteHost TEXT, Service TEXT)")
+            database.executemany(
+                "INSERT INTO wtmp(Type, User, Login, TTY, RemoteHost, Service) VALUES(?, ?, ?, ?, ?, ?)",
+                [(1, "reboot", micros, "~", "6.12", None), (3, "ann", micros, "pts/0", "192.0.2.1", None),
+                 (3, "cat", micros, "pts/5", None, "su-l"), (3, "eve", micros, "pts/2", "tmux(12).%0", None),
+                 (3, "eve", micros, "pts/4", ":0", None), (3, "zed", micros, "pts/6", "::1", None)])
+            database.commit()
+            database.close()
+            # The login present in both formats counts once.
+            os.utime(db, (now.timestamp(), now.timestamp()))
+            self.assertEqual(read_logins(since, now, [path, db]), sorted(expected + [
+                (stamp, "cat", "pts/5", "", "su-l"), (stamp, "zed", "pts/6", "::1", "")]))
+            db.write_bytes(b"SQLite format 3\0broken")
+            packed.write_bytes(packed.read_bytes()[:50])
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(read_logins(since, now, [db, packed, path, Path(tmp, "none")]), expected)
+            self.assertEqual(err.getvalue().count("Cannot read login records"), 2)
+
+    def test_login_records(self):
+        def at(seconds):
+            return since + timedelta(seconds=seconds)
+        def report(records, logins, covered=since, **options):
+            records = [(at(s), tag, "1", msg, not forged) for s, tag, msg, *forged in records]
+            logins = [(at(s), *rest) for s, *rest in logins]
+            return [((stamp - since).total_seconds(), user, channel) for stamp, user, channel, *_ in
+                    app["events"](records, logins=logins, covered=covered, **options)]
+        def accept(seconds, user="ann", host="192.0.2.1", *forged):
+            return (seconds, "sshd", "Accepted password for %s from %s port 42" % (user, host), *forged)
+        ssh = (1, "ann", "pts/0", "192.0.2.1", "")
+        # A terminal identifies the session, so --interactive can show it.
+        self.assertEqual(report([accept(0)], [ssh], interactive=True), [(0, "ann", "ssh-tty")])
+        self.assertEqual(report([accept(0)], [], interactive=True), [])
+        # A host name matches by user and time; an address must be equal.
+        self.assertEqual(report([accept(0)], [(1, "ann", "pts/0", "host.example", "")]), [(0, "ann", "ssh-tty")])
+        self.assertEqual(report([accept(0, host="::ffff:192.0.2.1")], [ssh]), [(0, "ann", "ssh-tty")])
+        other = [(0, "ann", "ssh"), (1, "ann", "login-record")]
+        self.assertEqual(report([accept(0, host="192.0.2.2")], [ssh]), other)
+        # The closest login gets the terminal; a second one on the connection is separate.
+        self.assertEqual(report([accept(0), accept(5)], [(6, *ssh[1:])]), [(0, "ann", "ssh"), (5, "ann", "ssh-tty")])
+        self.assertEqual(report([accept(0)], [ssh, (2, *ssh[1:])]), [(0, "ann", "ssh-tty"), (2, "ann", "login-record")])
+        # Late, unlogged, other users' and forged logins do not match.
+        self.assertEqual(report([accept(0)], [(100, *ssh[1:])]), [(0, "ann", "ssh"), (100, "ann", "login-record")])
+        self.assertEqual(report([accept(0, "bob")], [ssh]), [(0, "bob", "ssh"), (1, "ann", "login-record")])
+        self.assertEqual(report([accept(0, "ann", "192.0.2.1", "forged")], [ssh]),
+                         [(0, "ann", "ssh-unverified"), (1, "ann", "login-record")])
+        # Known session types stay as they are.
+        start = (0.5, "sshd", "Starting session: command on pts/0 for ann from 192.0.2.1 port 42 id 0")
+        self.assertEqual(report([accept(0), start], [ssh]), [(0, "ann", "ssh-command")])
+        # Local logins and su only fill periods without logs.
+        local = [(1, "joe", "tty1", "", ""), (2, "bob", "pts/3", "", "su-l"), (3, "ann", "ssh", "192.0.2.1", "sshd"),
+                 (4, "ann", "tty2", "", "systemd-user")]
+        self.assertEqual(report([], local), [])
+        self.assertEqual(report([], local, covered=at(9)),
+                         [(1, "joe", "login-record"), (2, "bob", "su-l"), (3, "ann", "ssh")])
+
+    def test_login_records_cli(self):
+        end = datetime.now(timezone.utc)
+        logins = MagicMock(return_value=[(end - timedelta(days=5), "joe", "tty1", "", "")])
+        with patch.dict(app["main"].__globals__, login_records=logins):
+            users, err = self.combined([(1, "su", "1", "pam_unix(su:session): session opened for user bob")],
+                                       2, FileNotFoundError())
+            self.assertEqual(users, ["joe", "bob"])
+            self.assertIn("Only login records cover that period", err)
+            logins.reset_mock()
+            self.combined([], 2, [], "--source", "journal")
+            logins.assert_not_called()
 
     def test_damaged_rotation(self):
         with tempfile.TemporaryDirectory() as tmp:
