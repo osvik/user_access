@@ -138,6 +138,7 @@ class ReportTests(unittest.TestCase):
             ("PWD=/a\n ; USER=root ; COMMAND=/bin/bash", "/bin/bash"),
             ("PWD=/ ; USER=root ; ENV=A=b ; COMMAND=/bin/bash", "/bin/bash"),
             ("CHROOT=/c ; PWD=/ ; USER=root ; GROUP=adm ; TSID=000001 ; COMMAND=/bin/bash", "/bin/bash"),
+            ("USER=root ; COMMAND=/bin/bash", "/bin/bash"),
             ("PWD=/very/long/path/moved/the/rest/to/another/message", "-")]
         for user in ("ann", "root"):  # sudo and PAM may disagree about the caller.
             for record, command in cases:
@@ -146,6 +147,29 @@ class ReportTests(unittest.TestCase):
         for record in ("PWD=/a ; TTY=pts/0 ; USER=root ; COMMAND=x", "TTY=unknown ; PWD=/ ; USER=root ; COMMAND=x",
                        "3 incorrect password attempts ; TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=x"):
             self.assertEqual(self.cli([("sudo", "1", "ann : " + record), ("sudo", "1", pam)], "-i")[1:], [])
+
+    def test_sudo_formats(self):
+        pam = ("sudo", "1", "pam_unix(sudo:session): session opened for user root(uid=0) by ann(uid=0)")
+        def command(*messages):
+            rows = self.cli([("sudo", "1", *m) if isinstance(m, tuple) else ("sudo", "1", m)
+                             for m in messages] + [pam], "-iv")[1:]
+            self.assertEqual([row[:3] for row in rows], [["root", "sudo", "ann"]])
+            return rows[0][-1]
+        first = "     ann : HOST=web ; TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/echo one"
+        more = "     ann : (command continued) %s"
+        self.assertEqual(command(first), "/bin/echo one")
+        self.assertEqual(command(first, more % "two", more % "three"), "/bin/echo one two three")
+        self.assertEqual(command(first, (more % "fake", "forged")), "/bin/echo one")
+        self.assertEqual(command("ann : TTY=pts/0 ; PWD=/long", more % "; USER=root ; COMMAND=/bin/true"),
+                         "/bin/true")
+        # A continuation without a beginning is ignored.
+        self.assertEqual(command(more % "stray", first), "/bin/echo one")
+        # sudo-rs
+        self.assertEqual(command("ann : TTY=/dev/pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/echo one [...]",
+                                 "[...]  two [...]", "[...]  three"), "/bin/echo one two three")
+        with patch("pwd.getpwuid", return_value=MagicMock(pw_name="ann")):
+            for message, expected in ((more % "x", True), ("[...] x", True), ("bob : (command continued) x", False)):
+                self.assertIs(app["verified"]("1001", "/usr/bin/sudo", message), expected)
 
     def test_journal_binary_message(self):
         entry = dict(__REALTIME_TIMESTAMP=str(int(since.timestamp() * 1e6)), _PID="1", _UID="0",

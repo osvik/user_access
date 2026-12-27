@@ -27,7 +27,10 @@ SFTP = re.compile(r"^session opened for local user (\S+) from ")
 CALLER = re.compile(r"(?:\(uid=\d+\))? by ([^\s(]*)\(uid=(\d+)\)")
 # Only the start of a sudo record is reliable. The caller chooses the directory,
 # environment and command, and can imitate or push out any field after it.
-SUDO = re.compile(r"^\s*(\S+)\s+:\s+(?:TTY=(\S+)\s+;\s+)?(?:CHROOT|PWD)=")
+SUDO = re.compile(r"^\s*(\S+)\s+:\s+(?:HOST=\S+\s+;\s+)?(?:TTY=(\S+)\s+;\s+)?(?:CHROOT|PWD|USER)=")
+# Long records span several messages. The second form belongs to sudo-rs, which
+# also ends unfinished messages with " [...]".
+CONTINUED = re.compile(r"^(?:\s*(\S+)\s+:\s+\(command continued\)|\[\.\.\.\] )")
 TERMINAL = re.compile(r"(?:/dev/)?(?:pts/\d+|tty\w+|console)")
 CRON = re.compile(r"^\((\S+)\) CMD \((.*)\)$")
 CRON_SERVICES = {"cron", "crond"}
@@ -114,8 +117,9 @@ def verified(uid, exe, message):
             by = CALLER.match(message, pam.end())
             return bool(by and pam[1] in SETUID_SERVICES
                         and by[2] == uid and by[1] in ("", sender))
-        detail = SUDO.match(message)
-        return bool(detail and detail[1] == sender)
+        detail = SUDO.match(message) or CONTINUED.match(message)
+        # A sudo-rs continuation names nobody and only extends a record by the same PID.
+        return bool(detail and detail[1] in (None, sender))
     if exe in SSH_PROGRAMS:
         # The monitor logs authentication as root; only session details
         # come from processes running as the user.
@@ -252,7 +256,16 @@ def events(records, no_cron=False, interactive=False, verbose=False):
         if trusted and tag in SUDO_SERVICES and pid and (verbose or interactive):
             detail = SUDO.match(message)
             if detail:
-                sudo[pid] = (stamp, detail)
+                sudo[pid] = (stamp, detail, message)
+                continue
+            more = CONTINUED.match(message)
+            if more:
+                if pid in sudo:
+                    start, detail, text = sudo[pid]
+                    rest = message[more.end():]
+                    if not more[1] and text.endswith(" [...]"):
+                        text = text[:-len(" [...]")]
+                    sudo[pid] = (start, detail, text + rest)
                 continue
         pam = PAM.match(message)
         if pam:
@@ -280,7 +293,7 @@ def events(records, no_cron=False, interactive=False, verbose=False):
                         detail = previous[1]
                         if not caller or caller.startswith("uid="):
                             caller = detail[1]
-                        command = sudo_command(detail.string, user)
+                        command = sudo_command(previous[2], user)
                         terminal = bool(TERMINAL.fullmatch(detail[2] or ""))
             rows.append((stamp, user, service, caller, host, command, terminal, trusted))
         elif tag in SSH:
@@ -344,7 +357,8 @@ def candidates(records, verbose=False, interactive=False):
     for record in records:
         _, tag, _, message, trusted = record
         if ((trusted and verbose and tag.lower() in CRON_SERVICES and CRON.match(message))
-                or (trusted and (verbose or interactive) and tag in ("sudo", "sudo-i") and SUDO.match(message))
+                or (trusted and (verbose or interactive) and tag in ("sudo", "sudo-i")
+                    and (SUDO.match(message) or CONTINUED.match(message)))
                 or is_access(record)):
             selected.append(record)
     return selected
