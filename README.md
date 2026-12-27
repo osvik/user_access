@@ -17,6 +17,10 @@ sudo ./user_access 14 --exclude mysql:su-l:uid=0
 sudo ./user_access 14 --exclude-user mysql
 ```
 
+You can combine short options after one dash. For example,
+`sudo ./user_access 7 -vnc` is equivalent to
+`sudo ./user_access 7 --verbose --no-cron --collapse`.
+
 To install a system-wide copy, run
 `sudo install -m 0755 -o root -g root user_access /usr/local/bin/user_access`.
 Then use `sudo user_access 7`.
@@ -33,15 +37,15 @@ DATE_TIME	USER	CHANNEL
 
 ## Optional filters and details
 
-- `--no-cron` hides `cron` and `crond` sessions. Other automation, such
+- `-n`, `--no-cron` hides `cron` and `crond` sessions. Other automation, such
   as a scheduled `su-l` invocation, can still appear.
-- `--interactive` selects logged SSH shells, console logins, common desktop
+- `-i`, `--interactive` selects logged SSH shells, console logins, common desktop
   logins (including autologin), and sudo sessions with a logged terminal.
   These are clues to interactive use. Automation can also use a terminal.
   Generic `ssh` rows, SSH commands, SFTP and `su` sessions are excluded.
   A real SSH login may therefore be missing if the server only logged
   authentication. Use `--no-cron` for a broader review.
-- `--verbose` adds `INITIATOR`, `SOURCE` and `COMMAND` to the same rows.
+- `-v`, `--verbose` adds `INITIATOR`, `SOURCE` and `COMMAND` to the same rows.
   A dash means unavailable or ambiguous. **Commands may contain secrets.**
   Review the output before sharing it.
 - `--exclude-user mysql` removes all accesses to the target account, including SSH.
@@ -49,7 +53,7 @@ DATE_TIME	USER	CHANNEL
   channel and initiator. Use the values shown by `--verbose`, including
   `-` for an unknown initiator. A named `root` and `uid=0` are distinct.
   Both exclusion flags can be repeated and work without `--verbose`.
-- `--collapse` applies after filtering. It moves regular runs of `su`, `su-l`,
+- `-c`, `--collapse` applies after filtering. It moves regular runs of `su`, `su-l`,
   `runuser`, `runuser-l`, `cron` and `crond` into a separate **RECURRING ACTIVITY**
   table at the end. SSH, SFTP, sudo and other channels stay in the main table.
 

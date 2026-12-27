@@ -44,6 +44,14 @@ class ReportTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.cli(messages, "--exclude", "mysql:su-l")
 
+    def test_short_options(self):
+        messages = [("su", "1", "pam_unix(su-l:session): session opened for user mysql by (uid=0)")] * 5
+        messages.append(("CRON", "2", "pam_unix(cron:session): session opened for user root by (uid=0)"))
+        expected = self.cli(messages, "7", "--verbose", "--no-cron", "--collapse")
+        self.assertEqual(self.cli(messages, "7", "-vnc"), expected)
+        self.assertEqual(self.cli(messages, "-v", "-n", "-c", "7"), expected)
+        self.assertEqual(self.cli(messages, "-iv"), self.cli(messages, "--interactive", "--verbose"))
+
     def test_collapse_cli(self):
         message = ("su", "1", "pam_unix(su-l:session): session opened for user mysql by (uid=0)")
         self.assertEqual(len(self.cli([message] * 5)), 6)

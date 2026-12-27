@@ -288,12 +288,12 @@ def main():
                         help="number of preceding 24-hour periods (default 14)")
     parser.add_argument("--source", choices=("auto", "journal", "files"), default="auto",
                         help="auto tries the journal first, then /var/log/auth.log*")
-    parser.add_argument("--no-cron", action="store_true", help="exclude cron sessions")
-    parser.add_argument("--interactive", action="store_true",
+    parser.add_argument("-n", "--no-cron", action="store_true", help="exclude cron sessions")
+    parser.add_argument("-i", "--interactive", action="store_true",
                         help="only SSH shells, console/desktop logins and sudo with a logged TTY")
-    parser.add_argument("--verbose", action="store_true",
+    parser.add_argument("-v", "--verbose", action="store_true",
                         help="include initiator, source and command when logged (may contain secrets)")
-    parser.add_argument("--collapse", action="store_true",
+    parser.add_argument("-c", "--collapse", action="store_true",
                         help="summarize regular runs of 5+ su, runuser or cron sessions")
     parser.add_argument("--exclude-user", action="append", default=[], metavar="USER",
                         help="exclude a target account across all channels (repeatable)")
