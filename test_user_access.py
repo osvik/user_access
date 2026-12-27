@@ -138,6 +138,20 @@ class ReportTests(unittest.TestCase):
                              "forced-command (config) 'internal-sftp'")]),
                 [("ann", label) for label in ("sftp", "ssh-command", "ssh-shell", "sftp")])
 
+    def test_ssh_keeps_authentication_time(self):
+        def at(seconds, tag, message):
+            return since + timedelta(seconds=seconds), tag, "1", message, True
+        accept = at(0, "sshd", "Accepted publickey for ann from ::1 port 42 ssh2")
+        other = at(1, "su", "pam_unix(su:session): session opened for user bob by (uid=0)")
+        start = "Starting session: shell on pts/0 for ann from ::1 port 42 id 0"
+        # A prompt session start refines the login without moving it.
+        self.assertEqual(list(app["events"]([accept, other, at(2, "sshd", start)])),
+                         [(since, "ann", "ssh-shell"), (other[0], "bob", "su")])
+        # A late one is a separate access; the login stays as it was.
+        self.assertEqual(list(app["events"]([accept, other, at(90000, "sshd", start)])),
+                         [(since, "ann", "ssh"), (other[0], "bob", "su"),
+                          (since + timedelta(seconds=90000), "ann", "ssh-shell")])
+
     def test_pam(self):
         services = ["su", "su-l", "sudo", "sudo-i", "gdm-password", "lightdm",
                     "sddm", "cron", "login", "runuser"]

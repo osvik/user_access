@@ -111,8 +111,9 @@ which often lack cron commands.
   `ssh-subsystem`. Remote commands need no terminal. For more detail on
   future sessions, an administrator can enable `LogLevel VERBOSE` in sshd.
   Review logging volume and privacy first. This tool changes no server settings.
-- A matching SSH session start replaces the initial connection row. Additional
-  sessions on a shared connection appear separately. Independent SFTP server
+- An SSH session start within a minute of authentication adds its type to the
+  connection row, which keeps the authentication time. Later or additional
+  sessions on the same connection appear separately. Independent SFTP server
   messages can produce extra rows because they lack a shared connection ID.
   Treat rows as log evidence, not a count of unique visits.
 - The default reads the system journal first. If unavailable or no matching
